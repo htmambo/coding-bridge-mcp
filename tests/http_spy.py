@@ -21,6 +21,8 @@ import json
 from typing import Any, Dict, Iterable, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+
 
 def sse_frames(
     content: str,
@@ -94,7 +96,14 @@ def _stream_lines(
 
 
 class _FakeStreamResponse:
-    """Minimal stand-in for ``httpx.Response`` used in streaming mode."""
+    """Minimal stand-in for ``httpx.Response`` used in streaming mode.
+
+    The read-once semantics of a genuinely streamed response are modelled:
+    once the lines have been iterated, the body can no longer be read. Real
+    httpx raises ``httpx.StreamConsumed`` there — a ``RuntimeError``, not an
+    ``httpx.RequestError`` — so a fake that always answers ``aread()``
+    would hide exactly that defect.
+    """
 
     def __init__(
         self,
@@ -110,12 +119,16 @@ class _FakeStreamResponse:
         self.headers.setdefault("content-type", content_type)
         self._lines = list(lines or [])
         self._body = body
+        self._consumed = False
 
     async def aiter_lines(self):
+        self._consumed = True
         for line in self._lines:
             yield line
 
     async def aread(self) -> bytes:
+        if self._consumed:
+            raise httpx.StreamConsumed()
         return self._body
 
 

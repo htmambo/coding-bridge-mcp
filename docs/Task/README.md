@@ -2,9 +2,11 @@
 
 ## Active Tasks
 - 🟡 [MCP 性能与运行稳定性优化](Active/PERFORMANCE_OPTIMIZATION_PLAN.md) - Proposed
-- 🔄 [流式响应改造：根治 MCP 审查调用超时](Active/STREAMING_RESPONSE_PLAN.md) - In progress 2026-11-29
 
 ## Completed Tasks (Archive)
+
+### 2026-11
+- ✅ [流式响应改造：根治 MCP 审查调用超时](Archive/2026-11/STREAMING_RESPONSE_PLAN.md) - Completed 2026-11-30
 
 ### 2026-09
 - ✅ [sensenova 接口容错硬化 + 演示脚本沉淀](Archive/2026-09/SENSENOVA_HARDENING_PLAN.md) - Completed 2026-09-16

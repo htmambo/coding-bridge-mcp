@@ -544,6 +544,65 @@ class TestStreamTermMatching:
 
         assert _body_blames_stream(b"streaming is disabled") is True
 
+    def test_generic_rejection_word_needs_streaming_in_the_same_message(self) -> None:
+        """"invalid" only blames the stream when the message says so.
+
+        A generic rejection word occurs in unrelated errors too, and the
+        request body is echoed back by some gateways — so "invalid api key"
+        plus a ``stream`` field must not trigger a doomed buffered retry.
+        """
+        from coding_bridge_mcp.api_client import _body_blames_stream
+
+        assert (
+            _body_blames_stream(
+                b'{"error_msg": "invalid api key", "param": "stream"}'
+            )
+            is False
+        )
+        assert (
+            _body_blames_stream(b'{"error_msg": "invalid stream parameter"}') is True
+        )
+
+    def test_echoed_request_body_does_not_blame_the_stream(self) -> None:
+        """An unrelated error plus an echoed request must not fall back.
+
+        Providers that echo the request body put ``"stream": true`` into
+        every error — so "model not supported" would otherwise be blamed on
+        streaming and cost a doomed extra request.
+        """
+        from coding_bridge_mcp.api_client import _body_blames_stream
+
+        assert (
+            _body_blames_stream(
+                b'{"error": {"message": "model gpt-x is not supported"},'
+                b' "echoed_request": {"stream": true}}'
+            )
+            is False
+        )
+
+    def test_named_stream_parameter_blames_the_stream(self) -> None:
+        """A body that names the offending parameter is about the stream."""
+        from coding_bridge_mcp.api_client import _body_blames_stream
+
+        assert (
+            _body_blames_stream(b'{"error_msg": "not supported", "param": "stream"}')
+            is True
+        )
+        assert _body_blames_stream(b'{"error_msg": "stream is not supported"}') is True
+        assert _body_blames_stream(b'{"error_msg": "streaming is disabled"}') is True
+
+    def test_downstream_field_name_does_not_trigger_fallback(self) -> None:
+        """A gateway error about the downstream service is not about streaming.
+
+        ``downstream`` is a real field name in gateway errors, and it contains
+        "stream" — the word-boundary rule must keep it out.
+        """
+        from coding_bridge_mcp.api_client import _body_blames_stream
+
+        assert (
+            _body_blames_stream(b'{"downstream": "service not available"}') is False
+        )
+
 
 class TestRealProviderErrorShapes:
     """Error bodies captured from the live qianfan endpoint.

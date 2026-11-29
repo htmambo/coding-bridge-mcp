@@ -96,13 +96,18 @@ class _StreamUnsupported(Exception):
     JSON body; handing that body back lets the caller parse it instead of
     requesting the answer a second time.
 
+    ``reason`` names the trigger so the fallback can be counted per cause
+    (``status_blame`` / ``non_sse`` / ``no_frames``) — the earliest signal
+    that a provider changed its streaming contract.
+
     This is a control-flow signal, not a user-facing error — it never escapes
-    ``_request_once``.
+    ``_request_attempt``.
     """
 
-    def __init__(self, body: bytes | None = None) -> None:
+    def __init__(self, body: bytes | None = None, reason: str = "") -> None:
         super().__init__("streaming not supported by provider")
         self.body = body
+        self.reason = reason
 
 
 class _UnparsedBody(Exception):
@@ -119,6 +124,48 @@ class _UnparsedBody(Exception):
     def __init__(self, body: bytes) -> None:
         super().__init__("response body has no usable chat structure")
         self.body = body
+
+
+class _LineCapture:
+    """Capture the raw lines of a response while they are being parsed.
+
+    A response body can be read only once: once ``httpx`` has iterated the
+    stream, ``aread()`` raises ``httpx.StreamConsumed`` — a ``RuntimeError``
+    rather than an ``httpx.RequestError``, so it would slip past the
+    transport-error mapping and escape the retry layer entirely.
+
+    The body of a response that turns out *not* to be an event stream is
+    still needed (it may carry the complete answer), so the lines are kept
+    while they are parsed and released as soon as the first frame proves
+    the stream is usable.
+    """
+
+    def __init__(self) -> None:
+        self._lines: List[str] = []
+        self._capturing = True
+
+    def capture(self, lines: Any) -> Any:
+        """Return an async iterator over ``lines`` that also records them."""
+        return self._capture(lines)
+
+    async def _capture(self, lines: Any) -> Any:
+        async for line in lines:
+            if self._capturing:
+                self._lines.append(line)
+            yield line
+
+    def release(self) -> None:
+        """Stop capturing and drop what was captured so far."""
+        self._capturing = False
+        self._lines.clear()
+
+    def body(self) -> bytes:
+        """Return the captured lines as a body the buffered parser accepts.
+
+        The lines are rejoined with ``\\n``: httpx strips the line
+        terminators, and JSON does not care how its whitespace is laid out.
+        """
+        return "\n".join(self._lines).encode("utf-8")
 
 
 # Keywords in error responses that indicate a retryable rate-limit / throttling
@@ -201,7 +248,7 @@ def _flatten_body_text(body: Any) -> str:
 def _first_override_keyword(body: Any) -> str | None:
     """Return the first ``_NON_RETRYABLE_OVERRIDE_KEYWORDS`` that matches ``body``,
     or ``None`` if none match. Used for diagnostic logging when the override
-    short-circuits the retry decision in ``_request_once``.
+    short-circuits the retry decision in ``_request_attempt``.
     """
     text = _flatten_body_text(body)
     for kw in _NON_RETRYABLE_OVERRIDE_KEYWORDS:
@@ -321,9 +368,12 @@ def _provider_error_code(payload: Dict[str, Any]) -> int | None:
     if isinstance(raw, bool):
         return -1
     try:
-        return int(raw)
+        value = int(raw)
     except (TypeError, ValueError):
         return -1
+    # ``200`` is a success literal (some gateways echo the HTTP status), and it
+    # must mean the same thing whether it arrives as ``"200"`` or as ``200``.
+    return 0 if value == 200 else value
 
 
 def _provider_error_message(payload: Dict[str, Any]) -> str:
@@ -362,21 +412,94 @@ _STREAM_FALLBACK_STATUSES = (400, 404, 405, 415, 422, 501)
 # Words that, together with a "stream"-shaped term, indicate the provider
 # rejected the request *because* of streaming — the only case where retrying
 # without ``stream`` is the right move.
-_STREAM_NEGATION_HINTS = (
+# Negation words that mean the provider refused the request *because* of
+# streaming. They are specific enough to be decisive on their own once the
+# body mentions streaming at all.
+_STREAM_NEGATION_HINTS_SPECIFIC = (
     "not support",
     "unsupported",
     "not implemented",
+    "not currently supported",
+    "not enabled",
+    "not available",
+    "unavailable",
+    "不支持",
+    "未实现",
+    "未开启",
+    "不可用",
+)
+
+# Generic rejection words. They also occur in unrelated errors ("invalid api
+# key", "unknown model", "account disabled"), so they only blame the stream
+# when the *same* message mentions streaming as well.
+_STREAM_NEGATION_HINTS_GENERIC = (
     "invalid",
     "unknown",
     "not allowed",
     "disabled",
-    "不支持",
-    "未实现",
-    "未开启",
+    "无效",
+    "非法",
 )
 
+# Values that name the offending parameter in an error body ("param": "stream").
+# A provider that reports the parameter it rejected is talking about the
+# stream itself, even when the message itself does not repeat the word.
+_STREAM_PARAMETER_NAMES = frozenset({"stream", "streaming", "stream_parameter"})
+
 # ``stream`` as a standalone word, so "upstream" / "downstream" do not match.
-_STREAM_TERM_RE = re.compile(r"(?<![a-z])stream")
+# Only letters are excluded at the boundaries: "text/event-stream" and
+# "stream_data" therefore match on purpose, while "restreaming" and
+# "streamer" do not.
+_STREAM_TERM_RE = re.compile(r"(?<![a-z])(?:streaming|streamed|streams?)(?![a-z])")
+
+
+def _mentions_stream(text: str) -> bool:
+    """Return True when the text mentions streaming.
+
+    ``stream`` must appear as a standalone word, so "upstream" / "downstream"
+    do not match; the Chinese wording is accepted too.
+    """
+    lowered = text.lower()
+    return bool(_STREAM_TERM_RE.search(lowered)) or "流式" in lowered or "串流" in lowered
+
+
+def _message_units(text: str) -> List[Tuple[str, str]]:
+    """Split an error body into its ``(key, value)`` message units.
+
+    A JSON error body holds several strings: the message, the offending
+    parameter, an echoed request field. Only the unit that actually contains
+    the rejection word matters — combining a word from one field with a
+    stream mention from another field is what makes "invalid api key" plus an
+    echoed ``"stream": true`` look like a stream rejection.
+
+    A body that is not JSON is a single unit. The traversal is iterative so
+    that a pathologically nested body cannot raise ``RecursionError``.
+
+    Only *string* leaves become units: a non-string scalar (a number, a
+    boolean) produces nothing. That is what keeps an echoed request body
+    (``"stream": true``) from being read as a mention of streaming — the
+    key is dropped together with its non-string value. Do not "fix" this by
+    stringifying scalars: it would reintroduce the echoed-body false
+    positive this unit split was made to remove.
+    """
+    try:
+        data = json.loads(text)
+    except Exception:
+        return [("", text)]
+
+    units: List[Tuple[str, str]] = []
+    stack: List[Tuple[str, Any]] = [("", data)]
+    while stack:
+        key, node = stack.pop()
+        if isinstance(node, str):
+            units.append((key, node))
+        elif isinstance(node, dict):
+            for item_key, item in node.items():
+                stack.append((str(item_key), item))
+        elif isinstance(node, list):
+            for item in node:
+                stack.append((key, item))
+    return units or [("", text)]
 
 
 def _body_blames_stream(body: bytes | str) -> bool:
@@ -389,20 +512,44 @@ def _body_blames_stream(body: bytes | str) -> bool:
     The match is deliberately narrow. A bare ``"stream" in body`` would also
     fire on unrelated text (``upstream``, ``downstream``, an echoed
     ``"stream": true`` request field), and each false positive costs a full
-    extra round trip. So the term must appear together with a negation or
-    rejection word, and the Chinese wording is accepted too.
+    extra round trip — a request that is doomed to fail again.
+
+    So the rules are, per message unit (a ``key: value`` pair of the error
+    body):
+
+    * a *specific* negation word ("not supported", "unsupported", ...) blames
+      the stream when the same unit mentions streaming, or when the body
+      names the stream parameter ("param": "stream");
+    * a *generic* rejection word ("invalid", "unknown", "not allowed",
+      "disabled") — which also occurs in unrelated errors such as
+      "invalid api key" — only blames the stream when the same unit mentions
+      streaming.
+
+    Known limitation: a provider that splits the message and the parameter
+    across two fields ("error_msg": "not supported", "param": "stream") is
+    only caught through the parameter name, not through the message.
     """
     if isinstance(body, bytes):
         text = body.decode("utf-8", errors="replace")
     else:
         text = body
-    lowered = text.lower()
-    # Match "stream" as a word so unrelated terms ("upstream", "downstream")
-    # do not trigger a fallback.
-    has_stream_term = bool(_STREAM_TERM_RE.search(lowered)) or "流式" in lowered
-    if not has_stream_term:
-        return False
-    return any(hint in lowered for hint in _STREAM_NEGATION_HINTS)
+
+    units = _message_units(text)
+    # A unit whose value *is* the parameter name means the provider is
+    # talking about the stream parameter itself.
+    names_stream_parameter = any(
+        value.strip().lower() in _STREAM_PARAMETER_NAMES for _, value in units
+    )
+
+    for key, value in units:
+        haystack = f"{key}: {value}".lower()
+        if any(hint in haystack for hint in _STREAM_NEGATION_HINTS_SPECIFIC):
+            if _mentions_stream(haystack) or names_stream_parameter:
+                return True
+        elif any(hint in haystack for hint in _STREAM_NEGATION_HINTS_GENERIC):
+            if _mentions_stream(haystack):
+                return True
+    return False
 
 
 def _safe_url(url: str) -> str:
@@ -429,6 +576,59 @@ def _bounded_text(value: Any, limit: int = _MAX_ERROR_BODY_CHARS) -> str:
     if len(text) <= limit:
         return text
     return f"{text[:limit]}... [truncated {len(text) - limit} chars]"
+
+
+# Transport failures a retry cannot fix: a malformed response, a redirect
+# loop, an unsupported scheme. Retrying them only burns the backoff budget
+# before the very same failure repeats.
+_NON_RETRYABLE_REQUEST_ERRORS = (
+    httpx.DecodingError,
+    httpx.TooManyRedirects,
+    httpx.UnsupportedProtocol,
+)
+
+
+def _map_transport_error(
+    exc: Exception,
+    *,
+    url: str,
+    model: str,
+    started_at: float,
+) -> ApiError:
+    """Map an httpx transport exception to an ``ApiError``.
+
+    Both request paths (streaming and buffered) funnel their transport
+    failures through this helper, so a timeout always reads the same way and
+    is always worth retrying. Mapping the same exception in two places led
+    to the two paths drifting apart.
+
+    The message is bounded because ``str(exc)`` of an httpx error can carry
+    the full request URL, and that message reaches the MCP caller.
+    """
+    elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+    if isinstance(exc, httpx.TimeoutException):
+        logger.error(
+            "http_request_timeout",
+            url=url,
+            model=model,
+            elapsed_ms=elapsed_ms,
+        )
+        return ApiError(
+            f"API request timed out: {type(exc).__name__}", retryable=True
+        )
+    retryable = not isinstance(exc, _NON_RETRYABLE_REQUEST_ERRORS)
+    detail = _bounded_text(str(exc))
+    logger.error(
+        "http_request_failed",
+        url=url,
+        model=model,
+        error=detail,
+        elapsed_ms=elapsed_ms,
+        retryable=retryable,
+    )
+    return ApiError(
+        f"API request failed: {type(exc).__name__}: {detail}", retryable=retryable
+    )
 
 
 def _normalize_usage(usage: Dict[str, Any] | None) -> Dict[str, Any] | None:
@@ -635,7 +835,7 @@ class HttpApiClient(ApiClient):
         last_exc: BaseException | None = None
         for attempt in range(max_retries + 1):
             try:
-                return await self._request_once(messages, model, temperature)
+                return await self._request_attempt(messages, model, temperature)
             except ApiError as exc:
                 last_exc = exc
                 if attempt >= max_retries:
@@ -662,26 +862,74 @@ class HttpApiClient(ApiClient):
             raise last_exc
         raise ApiError("request failed for an unknown reason")
 
-    async def _request_once(
+    async def _request_attempt(
         self,
         messages: List[Dict[str, str]],
         model: str,
         temperature: float,
     ) -> Tuple[str, Dict[str, Any] | None]:
-        """Perform a single HTTP request attempt.
+        """Perform one attempt of the retry loop, with a safety net.
 
         Uses streaming by default so that long thinking-mode generations
         deliver their first bytes within seconds instead of blocking until
         the whole response is buffered. Falls back to a non-streaming request
         when the provider rejects ``stream`` or answers with a non-SSE body.
 
+        ``settings.use_streaming=False`` skips the streaming path entirely —
+        the rollback switch for a provider whose streaming behaviour is
+        broken in a way the automatic fallback cannot cover.
+
         Raises ``ApiError`` on failure; ``ApiError.retryable`` tells the caller
         whether retrying makes sense.
         """
+        try:
+            return await self._request_with_fallback(messages, model, temperature)
+        except ApiError:
+            # Already classified — keep its retry semantics untouched.
+            raise
+        except Exception as exc:
+            # Last line of defence. The retry loop only understands
+            # ``ApiError``, so an unclassified exception (an httpx error that
+            # is not a ``RequestError``, a programming mistake, ...) would
+            # otherwise escape the retry loop and crash the whole MCP call.
+            # It is not retried: an unknown failure is not known to be
+            # transient, and retrying it would repeat the same mistake.
+            #
+            # The message is bounded because the text of an arbitrary
+            # exception is untrusted and reaches the MCP caller.
+            logger.exception(
+                "unclassified_request_error",
+                model=model,
+                error=_bounded_text(str(exc)),
+            )
+            raise ApiError(
+                f"API request failed unexpectedly: {_bounded_text(str(exc))}",
+                retryable=False,
+            ) from exc
+
+    async def _request_with_fallback(
+        self,
+        messages: List[Dict[str, str]],
+        model: str,
+        temperature: float,
+    ) -> Tuple[str, Dict[str, Any] | None]:
+        """Run one request, falling back to buffered mode when needed.
+
+        Invariant: the fallback logic lives in the ``except
+        _StreamUnsupported`` handler *below*, and that handler may issue
+        another HTTP request. Python does not route an exception raised
+        inside a handler to a sibling handler of the same ``try``, so
+        anything raised by the fallback path propagates out of this method
+        unchanged — which is exactly why the safety net sits in the caller
+        (``_request_attempt``) and not here. Do not move the fallback logic
+        into a sibling ``except`` clause of this method's ``try``: the safety
+        net would stop covering it.
+        """
+        use_streaming = self.settings.use_streaming
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "stream": True,
+            "stream": use_streaming,
             "temperature": temperature,
             "max_tokens": self.settings.max_tokens,
         }
@@ -699,16 +947,21 @@ class HttpApiClient(ApiClient):
             request_chars=sum(
                 len(m["content"]) for m in messages if isinstance(m.get("content"), str)
             ),
-            stream=True,
+            stream=use_streaming,
         )
         logger.debug("http_request_payload", model=model, max_tokens=self.settings.max_tokens)
 
         started_at = time.perf_counter()
-        client = await self._get_http_client()
         try:
-            result = await self._request_streaming(
-                client, payload, headers, model, safe_url, started_at
-            )
+            client = await self._get_http_client()
+            if not use_streaming:
+                result = await self._buffered_request(
+                    client, payload, headers, model, safe_url, started_at
+                )
+            else:
+                result = await self._request_streaming(
+                    client, payload, headers, model, safe_url, started_at
+                )
         except _StreamUnsupported as exc:
             # The provider cannot serve this request as a stream. If it already
             # produced a complete answer (it ignored the ``stream`` flag),
@@ -720,6 +973,7 @@ class HttpApiClient(ApiClient):
                 url=safe_url,
                 model=model,
                 elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
+                reason=exc.reason,
                 has_body=exc.body is not None,
                 body_bytes=len(exc.body) if exc.body is not None else 0,
             )
@@ -745,23 +999,10 @@ class HttpApiClient(ApiClient):
                 result = await self._buffered_request(
                     client, payload, headers, model, safe_url, started_at
                 )
-        except httpx.TimeoutException as exc:
-            logger.error(
-                "http_request_timeout",
-                url=safe_url,
-                model=model,
-                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
-            )
-            raise ApiError("API request timed out", retryable=True) from exc
         except httpx.RequestError as exc:
-            logger.error(
-                "http_request_failed",
-                url=safe_url,
-                model=model,
-                error=_bounded_text(str(exc)),
-                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
-            )
-            raise ApiError(f"API request failed: {exc}", retryable=True) from exc
+            raise _map_transport_error(
+                exc, url=safe_url, model=model, started_at=started_at
+            ) from exc
 
         content, usage = result
         return content, usage
@@ -789,6 +1030,8 @@ class HttpApiClient(ApiClient):
             "POST", self.settings.api_url, headers=headers, json=payload
         ) as response:
             if response.status_code != 200:
+                # ``aread()`` is safe here: nothing has consumed the stream
+                # yet, so the body is still available.
                 body = await response.aread()
                 # A status that blames ``stream`` means the provider does not
                 # accept streaming requests — fall back to buffered mode.
@@ -798,7 +1041,7 @@ class HttpApiClient(ApiClient):
                     # No body is handed back here: this response describes a
                     # rejected request, not an answer. The answer only exists
                     # after a buffered retry.
-                    raise _StreamUnsupported()
+                    raise _StreamUnsupported(reason="status_blame")
                 # _raise_for_http_error always raises.
                 self._raise_for_http_error(response, body, model, safe_url)
 
@@ -808,23 +1051,33 @@ class HttpApiClient(ApiClient):
                 # plain JSON body. The complete answer is already here — hand
                 # it back so the caller can parse it instead of issuing a
                 # second request (which would bill the generation twice).
-                raise _StreamUnsupported(body=await response.aread())
+                # The stream has not been consumed yet, so reading it is safe.
+                raise _StreamUnsupported(body=await response.aread(), reason="non_sse")
 
             frame_count = 0
-            async for chunk in _iter_sse_payloads(response.aiter_lines()):
+            # The body cannot be read again once the stream has been
+            # iterated — httpx raises ``StreamConsumed`` — so the lines are
+            # captured while they are parsed. The capture is released as soon
+            # as a frame proves the stream is a usable event stream.
+            capture = _LineCapture()
+            async for chunk in _iter_sse_payloads(capture.capture(response.aiter_lines())):
                 frame_count += 1
+                if frame_count == 1:
+                    capture.release()
                 chunk_usage = _accumulate_stream_chunk(
                     chunk, content_parts, reasoning_parts
                 )
                 if chunk_usage:
                     usage = chunk_usage
 
-            if frame_count == 0 and not content_parts and not reasoning_parts:
+            if frame_count == 0:
                 # The response claimed to be an event stream but carried no
                 # frame at all — a gateway that mislabelled its content type.
                 # The answer never arrived, so this is a structural failure
-                # and the buffered path may still deliver one.
-                raise _StreamUnsupported(body=await response.aread())
+                # and the buffered path may still deliver one. The captured
+                # lines are handed back so an already-complete answer can be
+                # parsed instead of being requested a second time.
+                raise _StreamUnsupported(body=capture.body(), reason="no_frames")
 
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
@@ -873,23 +1126,10 @@ class HttpApiClient(ApiClient):
             return await self._request_buffered(
                 client, payload, headers, model, safe_url, started_at
             )
-        except httpx.TimeoutException as exc:
-            logger.error(
-                "http_request_timeout",
-                url=safe_url,
-                model=model,
-                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
-            )
-            raise ApiError("API request timed out", retryable=True) from exc
         except httpx.RequestError as exc:
-            logger.error(
-                "http_request_failed",
-                url=safe_url,
-                model=model,
-                error=_bounded_text(str(exc)),
-                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
-            )
-            raise ApiError(f"API request failed: {exc}", retryable=True) from exc
+            raise _map_transport_error(
+                exc, url=safe_url, model=model, started_at=started_at
+            ) from exc
 
     async def _request_buffered(
         self,

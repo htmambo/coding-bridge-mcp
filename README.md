@@ -606,6 +606,7 @@ claude
 | `MCP_MAX_CONTEXT_CHARS` | 见 Provider | 上下文字符上限（兼容旧 `SPARK_MAX_CONTEXT_CHARS`） |
 | `MCP_MAX_MESSAGES` | `40` | 单会话最大消息数（兼容旧 `SPARK_MAX_MESSAGES`） |
 | `MCP_MAX_TOKENS` | 见 Provider | 单次最大输出 tokens（兼容旧 `SPARK_MAX_TOKENS`） |
+| `MCP_USE_STREAMING` | `true` | 是否使用 SSE 流式请求；`false` 时退回非流式请求（回滚开关） |
 | `LOG_LEVEL` | `INFO` | 结构化日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`），输出到 stderr |
 
 #### 代理 (PROXY)
@@ -848,7 +849,7 @@ Coding Plan 有 5 小时/周/月的请求次数限制，高峰期也可能触发
 >
 > 这直接消除了「上游正常生成、但客户端因读超时而中断」的故障模式：过去一次 4 万字符的审查可能耗时数分钟，超过 `MCP_TIMEOUT_SECONDS` 后连接被切断，而上游仍在后台正常完成（表现为上游控制台有正常输出、但 MCP 调用超时）。
 >
-> 若上游不支持流式（返回非 `text/event-stream` 或以 400 拒绝 `stream` 参数），客户端会**自动回退**到非流式请求，行为与旧版本一致。
+> 若上游不支持流式（返回非 `text/event-stream` 或以 400 拒绝 `stream` 参数），客户端会**自动回退**到非流式请求，行为与旧版本一致。若某个上游的流式行为本身有异常，可设置 `MCP_USE_STREAMING=false` 直接关掉流式请求，无需发版即可止血。
 
 建议客户端超时 ≤ 服务端超时，避免宿主未放弃时 coding-bridge 已因上游超时报错：
 

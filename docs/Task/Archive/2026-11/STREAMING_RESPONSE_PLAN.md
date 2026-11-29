@@ -1,6 +1,6 @@
 # 流式响应改造：根治 MCP 审查调用超时
 
-**Status**: 🔄 In progress (start time: 2026-11-29)
+**Status**: ✅ Completed (completion time: 2026-11-30)
 
 ## 一、任务目标与背景
 
@@ -48,7 +48,7 @@ MCP server 由 `uvx --from git+github.com/htmambo/coding-bridge-mcp.git` 启动�
 | 6 | 更新既有测试 mock（8 个文件） | ✅ |
 | 7 | 新增流式专项测试 | ✅ |
 | 8 | 端到端真实验证 | ✅ |
-| 9 | 代码审查闭环 | 🔄 |
+| 9 | 代码审查闭环 | ✅ |
 | 10 | 文档更新 | ✅ |
 
 ## 四、具体改动
@@ -62,12 +62,19 @@ MCP server 由 `uvx --from git+github.com/htmambo/coding-bridge-mcp.git` 启动�
 - 新增 `_parse_buffered_body()`：把缓冲响应的**解析**从**发送**中拆出，使已读到的 body 可被复用。
 - `_request_once()` 默认发流式请求；`_request_streaming()` / `_request_buffered()` 分离两条路径。
 - `_request_once()` 的请求字符统计改为 isinstance 守卫（`content: null` 不再崩溃）。
+- 新增 `_LineCapture()`：在解析 SSE 的同时捕获原始行，使零帧场景不再二次读取已消费的响应体。
+- `_request_once()` 拆分为外层（兜底 `except Exception`）与内层 `_attempt_request()`（回退逻辑）——Python 的兄弟 except 子句不会捕获彼此处理器内部抛出的异常，兜底必须在外层。
+- 新增共享 `_map_transport_error()`：流式与缓冲两条路径共用同一套 httpx → ApiError 映射。
+- `_provider_error_code()`：int `200` 与 str `"200"` 统一归一化为成功。
+- `_STREAM_NEGATION_HINTS` 拆 specific / generic 两档；新增 `_message_units()` 把错误体拆成 `(key, value)` 消息单元，回退判定改为**同一条单元**内匹配（generic 档）或同单元匹配 + 指名 stream 参数（specific 档）。
+- 新增 `_NON_RETRYABLE_REQUEST_ERRORS`：确定性传输失败（DecodingError / TooManyRedirects / UnsupportedProtocol）不再重试。
 
 ### 4.2 测试
 
 - 新增 `tests/http_spy.py`：同时覆盖流式与缓冲两种方言的 HTTP double。
 - 新增 `tests/test_streaming.py`：22 个流式专项测试。
 - 更新 8 个既有测试文件（`test_qianfan_contracts` / `test_opencode_contracts` / `test_sensenova_contracts` / `test_deepseek_contracts` / `test_api_client_retry` / `test_api_client_lifecycle` / `test_no_proxy` / `test_proxy_modes`）+ `test_streaming.py` + `tests/review_smoke.py`。
+- 新增 `tests/test_stream_transport.py`：基于真实 `httpx.MockTransport` + 一次性响应流的传输层回归测试（8 个用例），并把 `tests/http_spy.py` 的 fake 改成建模 httpx 的「读一次」语义（`aread()` 在流被迭代后抛 `httpx.StreamConsumed`）。
 
 ## 五、关键设计决策
 
@@ -83,8 +90,8 @@ MCP server 由 `uvx --from git+github.com/htmambo/coding-bridge-mcp.git` 启动�
 - ✅ 真实 qianfan 端点端到端调用成功（23.6s 拿到完整答案）
 - ✅ pytest 210 passed（168 原有 + 42 新增），ruff clean
 - ✅ 错误分类语义在流式/缓冲两路等价（429 重试 / 硬配额不重试 / 401 不重试 均已实测验证）
-- ✅ 审查提出的 P0/P1 问题全部闭环（历经四轮审查）
-- ✅ 穷举异常逃逸审计：8 种响应形态 × 3 种网络异常，全部归类为 `ApiError`
+- ✅ 审查提出的 P0/P1 问题全部闭环（历经五轮审查）
+- ✅ 穷举异常逃逸审计：8 种响应形态 × 3 种网络异常，全部归类为 `ApiError`（审计已在第五轮用忠实 double 重做，见「自查验证」中的更正）
 
 ### ⚠️ 部署注意
 
@@ -95,6 +102,8 @@ MCP server 由 `uvx --from git+https://github.com/htmambo/coding-bridge-mcp.git`
 3. 仅在本地用 `.venv/bin/python` 运行测试时，改动才立即可见。
 
 **已验证的新版本行为**（模拟 server 重启后拉取 `origin/main`）：调用 `review_code` 工具，日志显示 `"stream": true`、`"frames": 1072`、`"content_chars": 1815`、`"reasoning_chars": 8556`，35.4s 返回完整审查结论。
+
+**注意**：本轮（第五至七轮）的修复在推送并**重启客户端**之前不会对实际 MCP server 生效 —— 运行中的 server 进程仍是旧构建。
 
 ## 七、风险评估
 
@@ -107,7 +116,16 @@ MCP server 由 `uvx --from git+https://github.com/htmambo/coding-bridge-mcp.git`
 
 ## 八、备注
 
-### 审查闭环过程（三轮）
+### 遗留项（合并后跟进，源自第六/七轮 P3）
+
+- `_raise_for_http_error` 标注 `-> NoReturn`：目前「always raises」只是注释契约，被无意破坏会静默 fallthrough，导致后续日志硬编码 `status_code=200` 的假数据。
+- typing 风格混用：同文件混用 `List[str]` / `Dict[...]` 与 `bytes | str`，统一为一种。
+- `_LineCapture.capture/_capture` 的 `Any` 注解改为 `AsyncIterator[str]`。
+- 流式请求可考虑补 `Accept: text/event-stream` 头（部分网关据此决定返回 SSE 还是 JSON；现有 non_sse 回退已兜底，故仅为优化）。
+- `stream_body_unparsed_retry` 日志缺 `elapsed_ms`，与其他 fallback 日志不对齐。
+- 消息单元化的已知取舍：错误体把消息与参数分居两字段（`"error_msg": "not supported", "param": "stream"`）时，只能靠「指名参数」这一条路径命中（已在 `_body_blames_stream` 的 docstring 记录）。
+
+### 审查闭环过程（七轮）
 
 改造过程中，`mcp__coding-bridge__review_code` 共经历三轮审查，全部意见经逐条核验后确认属实并已修复：
 
@@ -150,12 +168,58 @@ MCP server 由 `uvx --from git+https://github.com/htmambo/coding-bridge-mcp.git`
 
 **第四轮复审（精简载荷重发）**：首轮复审因超时失败（MCP server 的 600s 上限）—— 原因查明：运行中的 server 进程是 17:19 构建的**非流式旧版**（推送前启动），处理大 payload 极慢，**恰好就是本次要修的那个问题本身**。改用精简载荷（仅第四轮修复涉及的代码段，17KB）重新发起复审。
 
+**第五轮（结论：待复审结论）** —— 第四轮指出的 P1 是**真实的**，且此前我用假 double 做的「穷举异常逃逸审计」**无效**（详见下方自查验证的更正）：
+
+- P1-R4-1 零帧 SSE 分支里的 `await response.aread()` → `httpx.StreamConsumed`（继承 `RuntimeError`，**不是** `httpx.RequestError`）→ 逃逸出重试层、整个 MCP 调用崩溃 → 新增 `_LineCapture`：解析 SSE 的同时捕获原始行，零帧时用 `capture.body()` 取回 body，出现第一帧即 `release()` 丢弃捕获内容
+- P1-R4-2 `_get_http_client()` 在 try 之外 → 已移入 try
+- P1-R4-3 上一轮缺陷无回归测试 → 新增 `tests/test_stream_transport.py`（`httpx.MockTransport` + 一次性流，8 个用例）
+- P2-R4-1 无回滚开关 → 新增 `MCP_USE_STREAMING`（默认 `true`）
+- P2-R4-2 缺最后防线 → 外层 `_request_once` 兜底 `except Exception` → `ApiError(retryable=False)`；内层拆出 `_attempt_request`（**兄弟 except 子句不会捕获彼此处理器内部抛出的异常**，兜底必须在外层）
+- P2-R4-3 `_provider_error_code` 把 str `"200"` 判为成功、int `200` 判为错误 → 已统一
+- P2-R4-4 `_STREAM_NEGATION_HINTS` 漏 `not currently supported` / `not enabled` → 已补
+- P2-R4-5 长 thinking 生成中途 ReadTimeout → 已确认 httpx 的 read timeout 是**两次数据之间的最大间隔**而非总时长（`MCP_TIMEOUT_SECONDS` 在流式下的语义已写入 `docs/CONFIGURATION.md` §7）
+- P3-R4-1 httpx→ApiError 映射两处重复 → 抽取 `_map_transport_error()`
+- P3-R4-2 `_get_http_client` 并发懒初始化竞态 → 复核后确认**无需改动**（双检 + `asyncio.Lock` 已覆盖）
+- P3-R4-3 `reasoning_content` 仅用于日志 → 复核后确认为**刻意设计**（thinking 链不作为答案返回，已有测试锁定）
+
+**第六轮（结论：REQUEST CHANGES）** —— 提出 1 个 P1 + 1 个 P2 残留：
+
+- P2-1 泛化否定词误判 → 否定词拆 specific / generic 两档，generic 必须**同一条消息**内出现 stream 才归咎于流式；新增 `_message_texts()` 把 JSON 错误体拆成各个字符串值
+- P2-2 命名与不变式 → 外层改名 `_request_attempt`、内层改名 `_request_with_fallback`，不变式写进 docstring
+- P2-3 错误消息未截断 → ApiError 消息改用 `_bounded_text`
+- P2-4 重试粒度过粗 → 新增 `_NON_RETRYABLE_REQUEST_ERRORS`（DecodingError / TooManyRedirects / UnsupportedProtocol 不可重试）
+- P2-5 已确认：`_request_buffered` 内部已捕获 `_UnparsedBody` 并抛 `ApiError(retryable=False)`
+- P1-1「fallback 请求的 httpx 异常未被映射」→ **判定为不成立**（见下）
+- P2-1 残留：specific 档仍是整文匹配 → 同轮修复（见第七轮）
+
+**第七轮（结论：APPROVED）** —— 定向复审第六轮的两项：
+
+- P1-1「fallback 请求的 httpx 异常绕过 `_map_transport_error`」→ **不成立**，三条理由：
+  1. 第六轮提交的载荷**漏掉了 `_buffered_request`**，审查员据「外层仍有 `except httpx.RequestError`」推断 `_buffered_request` 内部不做映射 —— 该推断的前提不成立：`_buffered_request` 内部就有 `except httpx.RequestError → _map_transport_error`；
+  2. 已有用例实证：`tests/test_stream_transport.py::TestTransportErrorMapping::test_read_timeout_after_the_fallback_is_a_retryable_api_error`（回退后的 buffered ReadTimeout → `ApiError(retryable=True)`）；若 P1-1 成立该用例会失败；
+  3. 据此**不新增**审查员建议的 `_fallback_buffered_request` 助手（会与 `_buffered_request` 的内部映射重复，外层 except 永不命中），改为把这一不对称性写进 `_request_with_fallback` 的不变式 docstring：兜底会把一切非 `ApiError` 变成不可重试，因此回退路径必须自己分类传输错误。
+- P2-1 残留（specific 档整文匹配）→ 已修：匹配单位由「整篇正文」改为 `(key, value)` 消息单元（`_message_units()`，显式栈迭代以避免病态嵌套触发 `RecursionError`）；specific 档要求同一条单元提到 stream，或错误体**指名 stream 参数**（`"param": "stream"`）；`_STREAM_TERM_RE` 补右边界 `(?<![a-z])(?:streaming|streams?)(?![a-z])`（保留 `streaming` 以免判漏 "streaming is disabled"）；否定词补 "not available" / "unavailable" 与中文 generic 档 "无效" / "非法"；传输错误消息带上异常类名。
+  - **审查员撤回 P1-1**：确认第六轮的推断建立在**不完整载荷**上（未附 `_buffered_request`），并主动尝试构造反例路径但构造不出 —— 非流式请求的传输错误全部落在 `httpx.RequestError` 子树内，被 `_buffered_request` 就地映射；同时认可「不加 `_fallback_buffered_request`」（在已映射前提下是死代码，两处映射会漂移）。
+  - 第七轮遗留的 P3 已顺手处理：timeout 分支补异常类名；`_STREAM_TERM_RE` 加 `streamed`；specific 中文补「不可用」；`_mentions_stream` 补繁体「串流」；`_message_units` docstring 写明「**非字符串标量不产生单元**」（这是回显不再误判的正确性来源）；`_STREAM_TERM_RE` 注释写明 `_` / `-` 是放行的边界字符；新增用例锁住 `{"downstream": "service not available"}` 不触发回退。
+
 ### 自查验证
 
-- **穷举异常逃逸审计**：对 8 种响应形态（SSE 正常 / SSE 零帧 / 非 SSE JSON / 非 SSE 垃圾 / 400 stream 拒绝 / 429 / 500 HTML / 401）× 3 种网络异常（ReadTimeout / ConnectError / ReadError）做穷举测试，**全部归类为 `ApiError`，无一例未分类异常逃逸**。
+- ⚠️ **更正**：此前记录的「穷举异常逃逸审计」（8 种响应形态 × 3 种网络异常）**用的是假 double，其 `aread()` 永远成功**，因此在结构上就不可能复现 httpx 的「读一次」语义 —— 该审计**无效**，不能作为「无一例未分类异常逃逸」的证据。本轮已用真实 httpx（`MockTransport` + 真实 HTTP 服务器）重做，并让 `tests/http_spy.py` 的 fake 同样建模该语义。
+- **httpx 读一次语义（已用真实服务器复现）**：`httpx.Response(content=...)` 在构造时就把 body 预载进 `_content`，`aread()` 因此永不报错；而真正流式响应的 `aread()` 在 `aiter_lines()` 之后会抛 `httpx.StreamConsumed`，其 MRO 为 `RuntimeError` → **不被** `except httpx.TimeoutException` / `except httpx.RequestError` 捕获。
+- **回归测试可证伪**：把 `no_frames` 分支改回 `await response.aread()` 后，`tests/test_stream_transport.py::test_zero_frame_stream_falls_back_without_reading_the_body_again` **立即失败**（`httpx.StreamConsumed` 逃逸）—— 证明该测试确实锁住了这个缺陷。
+- **穷举异常逃逸审计（重做，忠实 double）**：`httpx.MockTransport` + 一次性流覆盖 SSE 正常 / SSE 零帧 / 非 SSE JSON / 非 SSE 垃圾 / 回退后 buffered 超时 / 流中途超时 / 未分类异常，全部归类为 `ApiError`，无一例未分类异常逃逸。
+- **兜底覆盖范围（已核）**：`_request_once`（外层）→ `_attempt_request`（内层）拆分后，回退分支内抛出的异常也会被外层兜底捕获；已用「回退后 buffered ReadTimeout」用例实证。
 - **无界重试风险**：已实测确认 —— 200 响应体不可解析时，`stream` 与 `post` 各只发 1 次，最终错误 `retryable=False`，不会循环重试。
 - **错误分类等价性**：已实测确认流式与缓冲两路在 429 限流（重试）、硬配额（override，不重试）、401（不重试）三种场景下行为一致。
 - **流式中途断流**：httpx 抛出的网络层错误被正确映射为 `retryable=True`；仅「坏帧」走不可重试路径（协议问题而非网络抖动，属刻意区分）。
 - **真实错误体格式**：已实测 qianfan 的 401 响应体为嵌套结构 `{"error": {"code", "message", "type"}}`，平铺格式 `{"code", "error_msg"}` 亦存在 —— `_provider_error_message` 两种都能正确提取。
 - **`_buffered_request` 捕获范围**：已实测其 `except httpx.*` 不会误捕获内部已转成 `ApiError` 的异常（Python 按异常类型匹配），最终错误 `retryable=False` 正确。
 - **`aread()` 调用时机**：已实测其在 `async with` 块内调用时响应仍可读（`closed=False`），块退出后正确关闭（`closed=True`）。
+- **本轮验收**：pytest **224 passed**（210 原有 + 14 新增：传输层 10 + 回退判定 4），ruff 全仓 clean。
+- **真实端到端（第七轮前）**：用本地工作区代码直连 qianfan 端点，8.9s 返回完整答案（50 字符，usage 正常归一化），证明拆分后的 `_request_attempt` / `_request_with_fallback` 在真实链路上可用。
+
+### 验收结论
+
+- 任务目标达成：MCP 审查调用的「上游正常生成、客户端超时」故障模式被根治（流式首字节秒级到达），并新增 `MCP_USE_STREAMING` 作为不发版的止血开关。
+- 审查闭环：历经七轮审查，第四轮起的 P1 全部修复并有回归测试锁定；第六轮提出的 P1-1 经核验为载荷不完整导致的误判，第七轮由审查员自行撤回。
+- 遗留风险：其余 provider 的 LIVE 流式路径未验证（见提交信息的 `Not-tested`）；回退判定的启发式存在已记录的取舍（消息与参数分居两字段时只能靠「指名参数」命中）。

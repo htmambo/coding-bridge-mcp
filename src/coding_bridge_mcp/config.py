@@ -65,6 +65,7 @@ class Settings:
     max_history_response_chars: int = 262_144
     max_retries: int = 3
     retry_base_delay: float = 1.0
+    use_streaming: bool = True
 
 
 def _env(keys: str | list[str], default: str = "") -> str:
@@ -97,6 +98,23 @@ def _env_float(keys: str | list[str], default: float) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{keys!r} must be finite, got {raw!r}")
     return value
+
+
+def _env_bool(keys: str | list[str], default: bool) -> bool:
+    """Parse a boolean environment value with a useful error.
+
+    ``true``/``yes``/``on``/``1`` are true; ``false``/``no``/``off``/``0``
+    are false (case-insensitive).
+    """
+    raw = _env(keys, "true" if default else "false").strip().lower()
+    if raw in _TRUE_ALIASES:
+        return True
+    if raw in _FALSE_ALIASES:
+        return False
+    raise ValueError(
+        f"Invalid {keys!r} value {raw!r}. Expected one of: "
+        f"{sorted(_TRUE_ALIASES | _FALSE_ALIASES)}"
+    )
 
 
 def _parse_proxy_endpoint(scheme: str) -> Optional[ProxyEndpoint]:
@@ -210,6 +228,7 @@ def load_settings() -> Settings:
     max_history_response_chars = _env_int("MCP_MAX_HISTORY_RESPONSE_CHARS", 262_144)
     max_retries = _env_int("MCP_MAX_RETRIES", 3)
     retry_base_delay = _env_float("MCP_RETRY_BASE_DELAY", 1.0)
+    use_streaming = _env_bool("MCP_USE_STREAMING", True)
 
     api_url = _env(profile.api_url_env_vars, profile.default_api_url)
     default_model = _env(profile.model_env_vars, profile.default_model)
@@ -241,6 +260,7 @@ def load_settings() -> Settings:
         max_history_response_chars=max_history_response_chars,
         max_retries=max_retries,
         retry_base_delay=retry_base_delay,
+        use_streaming=use_streaming,
     )
 
 

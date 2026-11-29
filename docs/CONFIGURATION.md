@@ -179,6 +179,7 @@ DEEPSEEK_API_URL
 | `MCP_MAX_CONTEXT_CHARS` | `SPARK_MAX_CONTEXT_CHARS` | `1,048,576` | 当前 Provider 的会话历史字符上限 |
 | `MCP_MAX_MESSAGES` | `SPARK_MAX_MESSAGES` | `40` | 单会话最大消息条数 |
 | `MCP_MAX_TOKENS` | `SPARK_MAX_TOKENS` | `8,192` | HTTP 请求中的 `max_tokens` |
+| `MCP_USE_STREAMING` | 无 | `true` | 是否使用 SSE 流式请求；`false` 时直接走非流式请求（回滚开关） |
 | `LOG_LEVEL` | 无 | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`，输出到 stderr |
 
 通用参数的优先级为：
@@ -228,6 +229,7 @@ HTTPS_PROXY_HOST + HTTPS_PROXY_PORT
 - 客户端的启动/工具超时与 `MCP_TIMEOUT_SECONDS` 是两层独立设置；实际等待时间受较早触发的那一层限制。
 - 上游请求默认使用 **SSE 流式**响应。首字节通常在 1–2 秒内到达，因此 thinking 模式的长回答不再被整体读取超时切断；若上游不支持流式，客户端自动回退到非流式请求。
 - `MCP_TIMEOUT_SECONDS` 在流式模式下表现为**两次数据之间的最大间隔**（而非整个响应的总时长），只有上游完全停止推送数据时才会触发。
+- `MCP_USE_STREAMING=false` 可以在不发版的情况下关掉流式请求，直接退回非流式模式；这是流式行为异常时的止血开关。取值接受 `true`/`yes`/`on`/`1` 与 `false`/`no`/`off`/`0`（大小写不敏感），其他取值会在启动时报错。
 
 ## 8. 当前仓库状态和风险
 

@@ -94,6 +94,8 @@ MCP server 由 `uvx --from git+https://github.com/htmambo/coding-bridge-mcp.git`
 2. 推送后需 **重启 MCP 客户端**（Claude Code / Kimi Code）以重新拉取并启动新版本；
 3. 仅在本地用 `.venv/bin/python` 运行测试时，改动才立即可见。
 
+**已验证的新版本行为**（模拟 server 重启后拉取 `origin/main`）：调用 `review_code` 工具，日志显示 `"stream": true`、`"frames": 1072`、`"content_chars": 1815`、`"reasoning_chars": 8556`，35.4s 返回完整审查结论。
+
 ## 七、风险评估
 
 | 风险 | 缓解措施 |

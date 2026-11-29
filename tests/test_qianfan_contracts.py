@@ -22,16 +22,16 @@ What we lock down here:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from importlib import reload
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from typing import Any
 
 from coding_bridge_mcp import api_client as api_client_module
 from coding_bridge_mcp import config as config_module
 from coding_bridge_mcp.config import Settings
+from tests import http_spy
 
 # Re-resolve ApiError / HttpApiClient via ``api_client_module`` inside each
 # test that needs to compare exception types. A top-level ``from ... import
@@ -130,38 +130,10 @@ def _spy_async_client(
     *,
     status_code: int = 200,
     body: dict | None = None,
-) -> MagicMock:
-    """Patch httpx.AsyncClient; record the post() call kwargs in ``captured``."""
-    response_body = body if body is not None else {
-        "code": 0,
-        "choices": [{"message": {"content": "ok"}}],
-    }
-
-    def _spy(*args, **kwargs):
-        captured["ctor_args"] = args
-        captured["ctor_kwargs"] = dict(kwargs)
-        fake = MagicMock()
-        fake.__aenter__ = AsyncMock(return_value=fake)
-        fake.__aexit__ = AsyncMock(return_value=None)
-
-        post_response = MagicMock()
-        post_response.status_code = status_code
-        post_response.json.return_value = response_body
-        # Mirror a real HTTP response body — JSON-serialised, not str(dict).
-        # Some providers dump error bodies in non-JSON form; an api_client
-        # fallback path uses ``response.text`` after ``response.json()`` fails.
-        post_response.text = json.dumps(response_body, ensure_ascii=False)
-
-        async def _post(*p_args, **p_kwargs):
-            captured["post_url"] = p_args[0] if p_args else p_kwargs.get("url")
-            captured["post_headers"] = p_kwargs.get("headers", {})
-            captured["post_payload"] = p_kwargs.get("json")
-            return post_response
-
-        fake.post = _post
-        return fake
-
-    return patch("httpx.AsyncClient", side_effect=_spy)
+    **kwargs,
+) -> Any:
+    """Patch httpx.AsyncClient; record the request kwargs in ``captured``."""
+    return http_spy.make_spy_client(captured, status_code=status_code, body=body, **kwargs)
 
 
 def test_qianfan_posts_to_documented_endpoint() -> None:
@@ -172,7 +144,8 @@ def test_qianfan_posts_to_documented_endpoint() -> None:
             [{"role": "user", "content": "ping"}],
             model="glm-5.2",
         ))
-    assert captured["post_url"] == "https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions"
+    assert captured["stream_method"] == "POST"
+    assert captured["stream_url"] == "https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions"
 
 
 def test_qianfan_sends_bearer_authorization() -> None:
@@ -183,40 +156,36 @@ def test_qianfan_sends_bearer_authorization() -> None:
             [{"role": "user", "content": "ping"}],
             model="glm-5.2",
         ))
-    headers = captured["post_headers"]
+    headers = captured["stream_headers"]
     assert headers.get("Authorization") == "Bearer qianfan-test-key"
     assert headers.get("Content-Type") == "application/json"
 
 
 def test_qianfan_request_payload_shape() -> None:
-    """Payload contains model, messages, stream=False, and configured max_tokens."""
+    """Payload contains model, messages, stream=True, and configured max_tokens."""
     captured: dict = {}
     with _spy_async_client(captured):
         asyncio.run(HttpApiClient(_qianfan_settings()).call(
             [{"role": "user", "content": "ping"}],
             model="glm-5.2",
         ))
-    payload = captured["post_payload"]
+    payload = captured["stream_payload"]
     assert payload["model"] == "glm-5.2"
     assert payload["messages"] == [{"role": "user", "content": "ping"}]
-    assert payload["stream"] is False
+    assert payload["stream"] is True
     assert payload["max_tokens"] == 65_536
 
 
 def test_qianfan_200_response_returns_content_and_usage() -> None:
-    """Standard OpenAI-shape 200 response yields content and normalized usage."""
+    """A streamed 200 response yields content and normalized usage."""
     captured: dict = {}
-    body = {
-        "code": 0,
-        "choices": [{"message": {"content": "pong"}}],
-        "usage": {
-            "prompt_tokens": 11,
-            "completion_tokens": 22,
-            "total_tokens": 33,
-            "prompt_tokens_details": {"cached_tokens": 4},
-        },
+    usage_block = {
+        "prompt_tokens": 11,
+        "completion_tokens": 22,
+        "total_tokens": 33,
+        "prompt_tokens_details": {"cached_tokens": 4},
     }
-    with _spy_async_client(captured, body=body):
+    with _spy_async_client(captured, stream_content="pong", stream_usage=usage_block):
         content, usage = asyncio.run(
             HttpApiClient(_qianfan_settings()).call(
                 [{"role": "user", "content": "ping"}],
@@ -260,12 +229,8 @@ def test_qianfan_4xx_response_surfaces_message() -> None:
 def test_qianfan_response_without_usage_returns_none() -> None:
     """Provider that omits ``usage`` must not crash; content still returned."""
     captured: dict = {}
-    body = {
-        "code": 0,
-        "choices": [{"message": {"content": "pong"}}],
-        # No "usage" key on purpose — _normalize_usage returns None.
-    }
-    with _spy_async_client(captured, body=body):
+    # No usage on the terminal frame on purpose — _normalize_usage returns None.
+    with _spy_async_client(captured, stream_content="pong", stream_usage=None):
         content, usage = asyncio.run(HttpApiClient(_qianfan_settings()).call(
             [{"role": "user", "content": "ping"}],
             model="glm-5.2",

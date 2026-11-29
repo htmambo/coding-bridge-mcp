@@ -12,6 +12,7 @@ Covers four contract points:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from importlib import reload
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,6 +22,7 @@ import pytest
 
 from coding_bridge_mcp import config as config_module
 from coding_bridge_mcp.api_client import _build_client_kwargs, HttpApiClient
+from tests.http_spy import _FakeStreamContext, _FakeStreamResponse, sse_frames
 
 
 @pytest.fixture(autouse=True)
@@ -203,6 +205,15 @@ def _spy_async_client(captured: dict, response_payload: dict | None = None) -> M
         fake = MagicMock()
         fake.__aenter__ = AsyncMock(return_value=fake)
         fake.__aexit__ = AsyncMock(return_value=None)
+        # The client streams by default; keep the streaming dialect working so
+        # the call under test exercises the production path.
+        fake.stream = lambda *a, **k: _FakeStreamContext(
+            _FakeStreamResponse(
+                200,
+                lines=sse_frames("ok"),
+                body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            )
+        )
         post_response = MagicMock()
         post_response.status_code = 200
         post_response.json.return_value = payload

@@ -50,11 +50,51 @@ def _make_response(status_code: int, body: dict, headers: dict | None = None) ->
     return resp
 
 
+def _make_stream_response(status_code: int, body: dict, headers: dict | None = None):
+    """Build a streaming response double for the given JSON body.
+
+    The provider answers with an event stream; the frames carry the assistant
+    text in ``delta.content`` and the terminal frame carries ``usage``.
+    A provider-level failure (HTTP 200 with ``code != 0``) is delivered as a
+    single error frame, matching how such providers surface it while streaming.
+    A non-200 status keeps the error body readable via ``aread()``.
+    """
+    from tests.http_spy import _FakeStreamContext, _FakeStreamResponse, sse_frames
+
+    message = ""
+    usage = None
+    choices = body.get("choices") or []
+    if choices:
+        message = (choices[0].get("message") or {}).get("content") or ""
+    usage = body.get("usage")
+
+    if body.get("code") not in (None, 0):
+        lines = ["data: " + json.dumps(body, ensure_ascii=False), "data: [DONE]"]
+    else:
+        lines = sse_frames(message, usage=usage)
+
+    raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    response = _FakeStreamResponse(
+        status_code,
+        content_type="text/event-stream",
+        lines=lines,
+        body=raw,
+        headers=dict(headers or {}),
+    )
+    return response, _FakeStreamContext(response)
+
+
 class _RetryTracker:
     """Records each call and returns configured sequence of responses/errors.
 
     ``responses`` may contain httpx Response-like objects (MagicMock) or
     Exception instances.  The async ``__call__`` returns/raises them in order.
+
+    The tracker backs **both** request dialects: ``post`` (buffered) and
+    ``stream`` (the production path). A response built by ``_make_response``
+    is a buffered response, so the tracker converts it into the equivalent
+    streaming response — keeping one sequence of expectations for both paths
+    and preserving ``call_count`` as the number of HTTP attempts.
     """
 
     def __init__(self, responses: list):
@@ -70,6 +110,26 @@ class _RetryTracker:
         if isinstance(item, Exception):
             raise item
         return item
+
+    def _stream(self, *args, **kwargs):
+        """Entry point for ``client.stream(...)``.
+
+        Records the call and returns an async context manager. Exceptions
+        scheduled for this attempt are raised eagerly, mirroring httpx's
+        behaviour of failing before any body is produced.
+        """
+        self.call_args_list.append((args, kwargs))
+        idx = self.call_count
+        self.call_count += 1
+        item = self.responses[idx % len(self.responses)]
+        if isinstance(item, Exception):
+            raise item
+        body = item.json.return_value if isinstance(item, MagicMock) else {}
+        status = getattr(item, "status_code", 200)
+        response, context = _make_stream_response(status, body, dict(getattr(item, "headers", {}) or {}))
+        # Preserve the buffered response for assertions that inspect it.
+        item.stream_response = response
+        return context
 
 
 async def _run_with_client(client: HttpApiClient):
@@ -175,6 +235,7 @@ class TestRetryOn429:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             content, usage = asyncio.run(_run_with_client(HttpApiClient(_settings())))
@@ -193,6 +254,7 @@ class TestRetryOn429:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             with pytest.raises(ApiError, match="rate limit"):
@@ -215,6 +277,7 @@ class TestRetryOn5xx:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             content, _ = asyncio.run(_run_with_client(HttpApiClient(_settings())))
@@ -233,6 +296,7 @@ class TestNoRetryOn4xx:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             with pytest.raises(ApiError, match="invalid api key"):
@@ -263,6 +327,7 @@ class TestRetryOnRateLimitKeywords:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             content, _ = asyncio.run(_run_with_client(HttpApiClient(_settings())))
@@ -284,6 +349,7 @@ class TestRetryOnTimeout:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             content, _ = asyncio.run(_run_with_client(HttpApiClient(_settings())))
@@ -305,6 +371,7 @@ class TestRetryOnRequestError:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             content, _ = asyncio.run(_run_with_client(HttpApiClient(_settings())))
@@ -328,6 +395,7 @@ class TestNoRetryOnUnrecoverable:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             with pytest.raises(ApiError, match="empty content"):
@@ -347,6 +415,7 @@ class TestZeroRetries:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             with pytest.raises(ApiError, match="rate limit"):
@@ -439,6 +508,7 @@ class TestNoRetryOnOverride:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             with pytest.raises(ApiError, match="quota"):
@@ -456,6 +526,7 @@ class TestNoRetryOnOverride:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             with pytest.raises(ApiError):
@@ -474,6 +545,7 @@ class TestNoRetryOnOverride:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             with pytest.raises(ApiError):
@@ -492,6 +564,7 @@ class TestNoRetryOnOverride:
             fake.__aenter__ = AsyncMock(return_value=fake)
             fake.__aexit__ = AsyncMock(return_value=None)
             fake.post = tracker
+            fake.stream = tracker._stream
             mock_cls.return_value = fake
 
             content, _ = asyncio.run(_run_with_client(HttpApiClient(_settings())))

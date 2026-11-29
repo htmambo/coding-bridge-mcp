@@ -844,6 +844,12 @@ Coding Plan 有 5 小时/周/月的请求次数限制，高峰期也可能触发
 2. **服务端层（coding-bridge → 上游 LLM）**：由 `MCP_TIMEOUT_SECONDS`（旧名 `SPARK_TIMEOUT_SECONDS`）控制，**默认 300 秒**（经多轮及高峰期实测，120 秒在上游 LLM 高负载时易被打断），超过即被 `httpx` 打断（见 `src/coding_bridge_mcp/config.py`）。
    - `uvx` 从 git 启动时不会加载仓库 `.env`，需在宿主配置（`~/.claude.json` 或 `~/.kimi-code/mcp.json`）的 `env` 字段显式传入才可靠。
 
+> **流式传输（默认）**：自 v0.3.0 起，客户端对上游默认使用 SSE 流式请求。thinking 模型（如 `glm-5.3`）会在 `delta.reasoning_content` 中持续输出推理链，而最终答案在 `delta.content` 中——非流式模式下必须等整个回答生成完毕才收到首字节，而流式模式下首字节通常在 **1–2 秒**内到达。
+>
+> 这直接消除了「上游正常生成、但客户端因读超时而中断」的故障模式：过去一次 4 万字符的审查可能耗时数分钟，超过 `MCP_TIMEOUT_SECONDS` 后连接被切断，而上游仍在后台正常完成（表现为上游控制台有正常输出、但 MCP 调用超时）。
+>
+> 若上游不支持流式（返回非 `text/event-stream` 或以 400 拒绝 `stream` 参数），客户端会**自动回退**到非流式请求，行为与旧版本一致。
+
 建议客户端超时 ≤ 服务端超时，避免宿主未放弃时 coding-bridge 已因上游超时报错：
 
 **Claude Code 示例：**

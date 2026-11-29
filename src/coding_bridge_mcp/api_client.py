@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
+import re
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
@@ -84,6 +86,39 @@ class ApiError(Exception):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
+
+
+class _StreamUnsupported(Exception):
+    """Raised internally when the provider cannot serve a streaming request.
+
+    ``body`` carries the response body when one was already read. A provider
+    that ignores the ``stream`` flag sends the complete answer as a plain
+    JSON body; handing that body back lets the caller parse it instead of
+    requesting the answer a second time.
+
+    This is a control-flow signal, not a user-facing error — it never escapes
+    ``_request_once``.
+    """
+
+    def __init__(self, body: bytes | None = None) -> None:
+        super().__init__("streaming not supported by provider")
+        self.body = body
+
+
+class _UnparsedBody(Exception):
+    """Raised when a 200 response body has no usable chat structure.
+
+    This separates *structural* failures — the body is not a chat completion
+    at all (empty, NDJSON, a mislabelled event stream) — from *semantic*
+    ones such as a provider error code or an empty answer. A structural
+    failure means the answer was never delivered, so re-requesting it in
+    buffered mode is the only way forward; a semantic failure would produce
+    the same result again.
+    """
+
+    def __init__(self, body: bytes) -> None:
+        super().__init__("response body has no usable chat structure")
+        self.body = body
 
 
 # Keywords in error responses that indicate a retryable rate-limit / throttling
@@ -195,6 +230,21 @@ def _body_hints_rate_limit(body: Any) -> bool:
     return any(kw in text for kw in _RETRYABLE_RATE_LIMIT_HINTS)
 
 
+def _body_mentions_stream(body: bytes | str) -> bool:
+    """Return True when an error body blames the ``stream`` parameter.
+
+    Providers that do not implement streaming usually answer a streaming
+    request with a 400 whose message mentions ``stream``. That specific
+    case is the signal to retry the same request in buffered mode; every
+    other error keeps its normal semantics.
+    """
+    if isinstance(body, bytes):
+        text = body.decode("utf-8", errors="replace")
+    else:
+        text = body
+    return "stream" in text.lower()
+
+
 def _extract_retry_after(headers: Dict[str, Any]) -> float | None:
     """Parse Retry-After header (delay-seconds or HTTP-date) into seconds.
 
@@ -243,6 +293,116 @@ def _compute_backoff_delay(
     if retry_after is not None and retry_after > delay:
         delay = retry_after
     return max(0.0, delay)
+
+
+_PROVIDER_SUCCESS_CODES = frozenset({"0", "ok", "success", "200"})
+
+
+def _provider_error_code(payload: Dict[str, Any]) -> int | None:
+    """Return the provider's own error code, or ``None`` when there is none.
+
+    Providers such as qianfan wrap the OpenAI shape with a ``code`` field:
+    ``0`` means success, anything else is an error. The value is not always an
+    int — some gateways send ``null``, a numeric string, or an HTTP-style
+    success literal — so it is normalised here.
+
+    ``None`` (the key is absent or ``null``) means "no error". Known success
+    literals are treated as success too; a value that cannot be parsed is
+    reported as an error, because treating an unreadable code as success would
+    silently swallow a real failure.
+    """
+    raw = payload.get("code")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip().lower()
+        if stripped in _PROVIDER_SUCCESS_CODES:
+            return 0
+    if isinstance(raw, bool):
+        return -1
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _provider_error_message(payload: Dict[str, Any]) -> str:
+    """Extract the provider's error message from a payload.
+
+    Field names differ across providers (``error_msg`` on qianfan,
+    ``message`` elsewhere, ``msg`` on some gateways), so all known aliases are
+    tried in turn.
+    """
+    for key in ("error_msg", "message", "msg", "error"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            nested = value.get("message") or value.get("detail")
+            if nested:
+                return str(nested)
+            return str(value)
+        if value:
+            return str(value)
+    return "unknown error"
+
+
+def _provider_error_retryable(payload: Dict[str, Any]) -> bool:
+    """Return True when a provider-level error is worth retrying.
+
+    Mirrors the classification the HTTP-status path applies: hard
+    configuration / billing errors are never retried, while rate-limit and
+    burst-protection messages are.
+    """
+    if _first_override_keyword(payload) is not None:
+        return False
+    return _body_hints_rate_limit(payload)
+
+
+_STREAM_FALLBACK_STATUSES = (400, 404, 405, 415, 422, 501)
+
+# Words that, together with a "stream"-shaped term, indicate the provider
+# rejected the request *because* of streaming — the only case where retrying
+# without ``stream`` is the right move.
+_STREAM_NEGATION_HINTS = (
+    "not support",
+    "unsupported",
+    "not implemented",
+    "invalid",
+    "unknown",
+    "not allowed",
+    "disabled",
+    "不支持",
+    "未实现",
+    "未开启",
+)
+
+# ``stream`` as a standalone word, so "upstream" / "downstream" do not match.
+_STREAM_TERM_RE = re.compile(r"(?<![a-z])stream")
+
+
+def _body_blames_stream(body: bytes | str) -> bool:
+    """Return True when an error body blames the ``stream`` parameter.
+
+    Providers that do not implement streaming answer a streaming request with
+    an error mentioning ``stream``. Only that specific case means "retry
+    without streaming"; every other error keeps its normal semantics.
+
+    The match is deliberately narrow. A bare ``"stream" in body`` would also
+    fire on unrelated text (``upstream``, ``downstream``, an echoed
+    ``"stream": true`` request field), and each false positive costs a full
+    extra round trip. So the term must appear together with a negation or
+    rejection word, and the Chinese wording is accepted too.
+    """
+    if isinstance(body, bytes):
+        text = body.decode("utf-8", errors="replace")
+    else:
+        text = body
+    lowered = text.lower()
+    # Match "stream" as a word so unrelated terms ("upstream", "downstream")
+    # do not trigger a fallback.
+    has_stream_term = bool(_STREAM_TERM_RE.search(lowered)) or "流式" in lowered
+    if not has_stream_term:
+        return False
+    return any(hint in lowered for hint in _STREAM_NEGATION_HINTS)
 
 
 def _safe_url(url: str) -> str:
@@ -321,6 +481,104 @@ def _normalize_usage(usage: Dict[str, Any] | None) -> Dict[str, Any] | None:
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": 0,
     }
+
+
+async def _iter_sse_payloads(lines: Any) -> Any:
+    """Yield decoded JSON payloads from an SSE line stream.
+
+    Handles the OpenAI-compatible ``data: {json}`` framing plus the
+    ``data: [DONE]`` sentinel. Blank lines and comment lines (``: ...``)
+    are skipped. Malformed JSON raises ``ApiError`` — a truncated stream is
+    a real failure, not something to paper over with a partial answer.
+    """
+    async for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:") :].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            payload = json.loads(data)
+        except Exception as exc:
+            raise ApiError(
+                f"Failed to parse streaming chunk: {exc}\nData: {_bounded_text(data)}"
+            )
+        if isinstance(payload, dict):
+            yield payload
+
+
+def _accumulate_stream_chunk(
+    payload: Dict[str, Any],
+    content_parts: List[str],
+    reasoning_parts: List[str],
+) -> Dict[str, Any] | None:
+    """Fold one streaming chunk into the accumulators; return its usage if any.
+
+    OpenAI-compatible streams put the assistant text in ``choices[0].delta.content``
+    and the thinking chain in ``choices[0].delta.reasoning_content``. The
+    terminal chunk carries ``usage``; earlier chunks omit it.
+
+    Failures ride on the stream itself in three shapes, all of which must be
+    surfaced rather than silently skipped:
+
+    * a provider-specific ``code`` (qianfan: ``code != 0`` with HTTP 200),
+    * an OpenAI-style ``error`` object,
+    * neither — in which case the frame simply carries no content.
+    """
+    code = _provider_error_code(payload)
+    if code is not None and code != 0:
+        message = _provider_error_message(payload)
+        logger.error(
+            "provider_error_code",
+            code=code,
+            error_message=message,
+        )
+        override_match = _first_override_keyword(payload)
+        if override_match is not None:
+            logger.warning(
+                "non_retryable_override",
+                code=code,
+                matched_keyword=override_match,
+            )
+            retryable = False
+        else:
+            retryable = _provider_error_retryable(payload)
+        raise ApiError(
+            f"API error {code}: {message} (sid={payload.get('sid')})",
+            retryable=retryable,
+        )
+
+    error = payload.get("error")
+    if error and isinstance(error, (dict, str)):
+        message = _provider_error_message(payload)
+        logger.error("stream_error_frame", error_message=message)
+        raise ApiError(
+            f"API stream error: {message}",
+            retryable=_provider_error_retryable(payload),
+        )
+
+    usage = payload.get("usage")
+    choices = payload.get("choices")
+    # A malformed frame must not raise an unclassified error: guard the shape
+    # and simply ignore frames that carry nothing usable.
+    if not isinstance(choices, list) or not choices:
+        return usage
+    first = choices[0]
+    if not isinstance(first, dict):
+        return usage
+    delta = first.get("delta")
+    if not isinstance(delta, dict):
+        return usage
+    text = delta.get("content")
+    if isinstance(text, str) and text:
+        content_parts.append(text)
+    reasoning = delta.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        reasoning_parts.append(reasoning)
+    return usage
 
 
 class ApiClient(ABC):
@@ -412,13 +670,18 @@ class HttpApiClient(ApiClient):
     ) -> Tuple[str, Dict[str, Any] | None]:
         """Perform a single HTTP request attempt.
 
+        Uses streaming by default so that long thinking-mode generations
+        deliver their first bytes within seconds instead of blocking until
+        the whole response is buffered. Falls back to a non-streaming request
+        when the provider rejects ``stream`` or answers with a non-SSE body.
+
         Raises ``ApiError`` on failure; ``ApiError.retryable`` tells the caller
         whether retrying makes sense.
         """
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "stream": False,
+            "stream": True,
             "temperature": temperature,
             "max_tokens": self.settings.max_tokens,
         }
@@ -433,15 +696,182 @@ class HttpApiClient(ApiClient):
             url=safe_url,
             model=model,
             message_count=len(messages),
-            request_chars=sum(len(message.get("content", "")) for message in messages),
+            request_chars=sum(
+                len(m["content"]) for m in messages if isinstance(m.get("content"), str)
+            ),
+            stream=True,
         )
         logger.debug("http_request_payload", model=model, max_tokens=self.settings.max_tokens)
 
         started_at = time.perf_counter()
+        client = await self._get_http_client()
         try:
-            client = await self._get_http_client()
-            response = await client.post(
-                self.settings.api_url, headers=headers, json=payload
+            result = await self._request_streaming(
+                client, payload, headers, model, safe_url, started_at
+            )
+        except _StreamUnsupported as exc:
+            # The provider cannot serve this request as a stream. If it already
+            # produced a complete answer (it ignored the ``stream`` flag),
+            # parse that body rather than asking for the answer a second time
+            # — a second request would bill the generation twice and would
+            # block until the whole response is buffered again.
+            logger.info(
+                "stream_unsupported_fallback",
+                url=safe_url,
+                model=model,
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
+                has_body=exc.body is not None,
+                body_bytes=len(exc.body) if exc.body is not None else 0,
+            )
+            if exc.body is not None:
+                try:
+                    result = self._parse_buffered_body(exc.body, model, safe_url)
+                except _UnparsedBody as unparsed:
+                    # The provider answered 200 but the body carries no usable
+                    # chat structure — the answer never arrived. Re-request it
+                    # in buffered mode, which is the only way to get one.
+                    logger.info(
+                        "stream_body_unparsed_retry",
+                        url=safe_url,
+                        model=model,
+                        body_bytes=len(unparsed.body),
+                    )
+                    payload["stream"] = False
+                    result = await self._buffered_request(
+                        client, payload, headers, model, safe_url, started_at
+                    )
+            else:
+                payload["stream"] = False
+                result = await self._buffered_request(
+                    client, payload, headers, model, safe_url, started_at
+                )
+        except httpx.TimeoutException as exc:
+            logger.error(
+                "http_request_timeout",
+                url=safe_url,
+                model=model,
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            )
+            raise ApiError("API request timed out", retryable=True) from exc
+        except httpx.RequestError as exc:
+            logger.error(
+                "http_request_failed",
+                url=safe_url,
+                model=model,
+                error=_bounded_text(str(exc)),
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            )
+            raise ApiError(f"API request failed: {exc}", retryable=True) from exc
+
+        content, usage = result
+        return content, usage
+
+    async def _request_streaming(
+        self,
+        client: httpx.AsyncClient,
+        payload: Dict[str, Any],
+        headers: Dict[str, str],
+        model: str,
+        safe_url: str,
+        started_at: float,
+    ) -> Tuple[str, Dict[str, Any] | None]:
+        """Stream the response and fold the chunks into (content, usage).
+
+        Raises ``_StreamUnsupported`` when the provider answers with a
+        non-SSE body or an HTTP error that indicates ``stream`` is not
+        accepted — the caller then retries in buffered mode.
+        """
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        usage: Dict[str, Any] | None = None
+
+        async with client.stream(
+            "POST", self.settings.api_url, headers=headers, json=payload
+        ) as response:
+            if response.status_code != 200:
+                body = await response.aread()
+                # A status that blames ``stream`` means the provider does not
+                # accept streaming requests — fall back to buffered mode.
+                # Any other error (429 / 5xx / auth) must keep its normal
+                # retry semantics, so it is raised, not swallowed.
+                if response.status_code in _STREAM_FALLBACK_STATUSES and _body_blames_stream(body):
+                    # No body is handed back here: this response describes a
+                    # rejected request, not an answer. The answer only exists
+                    # after a buffered retry.
+                    raise _StreamUnsupported()
+                # _raise_for_http_error always raises.
+                self._raise_for_http_error(response, body, model, safe_url)
+
+            content_type = (response.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in content_type:
+                # The provider ignored the ``stream`` flag and answered with a
+                # plain JSON body. The complete answer is already here — hand
+                # it back so the caller can parse it instead of issuing a
+                # second request (which would bill the generation twice).
+                raise _StreamUnsupported(body=await response.aread())
+
+            frame_count = 0
+            async for chunk in _iter_sse_payloads(response.aiter_lines()):
+                frame_count += 1
+                chunk_usage = _accumulate_stream_chunk(
+                    chunk, content_parts, reasoning_parts
+                )
+                if chunk_usage:
+                    usage = chunk_usage
+
+            if frame_count == 0 and not content_parts and not reasoning_parts:
+                # The response claimed to be an event stream but carried no
+                # frame at all — a gateway that mislabelled its content type.
+                # The answer never arrived, so this is a structural failure
+                # and the buffered path may still deliver one.
+                raise _StreamUnsupported(body=await response.aread())
+
+        content = "".join(content_parts)
+        reasoning = "".join(reasoning_parts)
+
+        logger.info(
+            "http_response",
+            url=safe_url,
+            model=model,
+            status_code=200,
+            elapsed_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            stream=True,
+            content_chars=len(content),
+            reasoning_chars=len(reasoning),
+            frames=frame_count,
+        )
+
+        if not content:
+            hint = (
+                " (model returned only reasoning_content; the final answer is "
+                "empty — retry with a larger max_tokens, or switch to a "
+                "non-thinking model)"
+                if reasoning
+                else ""
+            )
+            raise ApiError(f"API returned empty content{hint}", retryable=False)
+
+        return content, _normalize_usage(usage)
+
+    async def _buffered_request(
+        self,
+        client: httpx.AsyncClient,
+        payload: Dict[str, Any],
+        headers: Dict[str, str],
+        model: str,
+        safe_url: str,
+        started_at: float,
+    ) -> Tuple[str, Dict[str, Any] | None]:
+        """Issue a buffered request, mapping transport errors to ``ApiError``.
+
+        Every buffered request goes through this helper so that a timeout or
+        connection failure is always reported as a retryable ``ApiError``.
+        Doing the mapping inline at each call site led to a branch that
+        silently let raw ``httpx`` exceptions escape.
+        """
+        try:
+            return await self._request_buffered(
+                client, payload, headers, model, safe_url, started_at
             )
         except httpx.TimeoutException as exc:
             logger.error(
@@ -461,14 +891,20 @@ class HttpApiClient(ApiClient):
             )
             raise ApiError(f"API request failed: {exc}", retryable=True) from exc
 
+    async def _request_buffered(
+        self,
+        client: httpx.AsyncClient,
+        payload: Dict[str, Any],
+        headers: Dict[str, str],
+        model: str,
+        safe_url: str,
+        started_at: float,
+    ) -> Tuple[str, Dict[str, Any] | None]:
+        """Perform the classic non-streaming request (fallback path)."""
+        response = await client.post(
+            self.settings.api_url, headers=headers, json=payload
+        )
         elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
-
-        try:
-            data = response.json()
-        except Exception as exc:
-            raise ApiError(
-                f"Failed to parse API response: {exc}\nBody: {_bounded_text(response.text)}"
-            ) from exc
 
         logger.info(
             "http_response",
@@ -477,51 +913,75 @@ class HttpApiClient(ApiClient):
             status_code=response.status_code,
             elapsed_ms=elapsed_ms,
             response_bytes=len(response.content),
+            stream=False,
         )
 
         if response.status_code != 200:
-            detail = data.get("message") if isinstance(data, dict) else None
-            if not detail and isinstance(data, dict) and "error" in data:
-                detail = data["error"].get("message") if isinstance(data["error"], dict) else str(data["error"])
+            self._raise_for_http_error(response, response.content, model, safe_url)
+
+        try:
+            return self._parse_buffered_body(response.content, model, safe_url)
+        except _UnparsedBody as unparsed:
+            raise ApiError(
+                "Failed to parse API response: body has no usable chat structure\n"
+                f"Body: {_bounded_text(unparsed.body)}",
+                retryable=False,
+            ) from None
+
+    def _parse_buffered_body(
+        self,
+        body: bytes,
+        model: str,
+        safe_url: str,
+    ) -> Tuple[str, Dict[str, Any] | None]:
+        """Parse a buffered (non-streaming) JSON response.
+
+        Shared by the buffered request path and the "provider ignored the
+        ``stream`` flag" fallback, so both classify provider-level failures
+        identically — including the hard-quota override that must never be
+        retried.
+
+        Structural failures (the body is not a chat completion at all) raise
+        ``_UnparsedBody`` so the caller can re-request in buffered mode;
+        semantic failures raise ``ApiError`` because re-requesting would
+        produce the same result.
+        """
+        try:
+            data = json.loads(body)
+        except Exception as exc:
+            raise _UnparsedBody(body) from exc
+
+        if not isinstance(data, dict):
+            raise _UnparsedBody(body)
+
+        # An OpenAI-style error object on a 200 response is a real failure and
+        # must be classified like the streaming path does — otherwise it would
+        # fall through to the structural guard below and lose its retry
+        # semantics and the hard-quota override.
+        error = data.get("error")
+        if isinstance(error, (dict, str)) and error:
+            message = _provider_error_message(data)
             logger.error(
-                "http_error_response",
+                "provider_error_message",
                 url=safe_url,
                 model=model,
-                status_code=response.status_code,
-                detail=detail,
+                error_message=message,
             )
-            # Step 1: hard configuration / billing errors must NEVER retry,
-            # even when status is 429 / 5xx (e.g. sensenova's "Workspace
-            # allocated quota exceeded" returns 429 but is a max_tokens wall).
-            override_match = _first_override_keyword(data)
-            if override_match is not None:
-                logger.warning(
-                    "non_retryable_override",
-                    url=safe_url,
-                    model=model,
-                    status_code=response.status_code,
-                    matched_keyword=override_match,
-                )
-                retryable = False
-            else:
-                # Retryable on 429 / 5xx, or when the body hints at rate limiting.
-                retryable = _is_retryable_status(response.status_code) or _body_hints_rate_limit(data)
             raise ApiError(
-                f"API HTTP {response.status_code}: "
-                f"{_bounded_text(detail or response.text or 'unknown error')}",
-                retryable=retryable,
-                retry_after=_extract_retry_after(dict(response.headers)) if retryable else None,
+                f"API error: {message}",
+                retryable=_provider_error_retryable(data),
             )
 
         # Native providers may wrap their own code/message fields on top of the OpenAI shape.
-        code = data.get("code", 0)
-        if code != 0:
+        code = _provider_error_code(data)
+        if code is not None and code != 0:
+            message = _provider_error_message(data)
             logger.error(
                 "provider_error_code",
                 url=safe_url,
                 model=model,
                 code=code,
-                error_message=data.get("message"),
+                error_message=message,
             )
             # Step 1: override takes precedence — hard configuration / billing
             # errors must not be retried even when the provider wraps them in
@@ -540,25 +1000,26 @@ class HttpApiClient(ApiClient):
                 # Provider-level errors are retryable when the message hints at
                 # rate limiting / burst protection (e.g. qianfan's "System protection
                 # triggered by request burst").
-                retryable = _body_hints_rate_limit(data)
+                retryable = _provider_error_retryable(data)
             raise ApiError(
-                f"API error {code}: {data.get('message')} (sid={data.get('sid')})",
+                f"API error {code}: {message} (sid={data.get('sid')})",
                 retryable=retryable,
             )
 
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise ApiError(
-                f"Unexpected API response structure: {exc}\nBody: {_bounded_text(data)}"
-            ) from exc
+            raise _UnparsedBody(body) from exc
 
         # Thinking-mode models (e.g. deepseek-v4-pro) emit the chain-of-thought
         # in ``reasoning_content`` and the final answer in ``content``. A
         # missing/empty ``content`` means the model produced no final answer —
         # surface it explicitly rather than silently returning an empty string
         # (which would let a review tool proceed on empty input).
-        if not content:
+        #
+        # A non-string content (e.g. a list of segments) is not an answer this
+        # client can return either; treat it like the streaming path does.
+        if not isinstance(content, str) or not content:
             # ``choices`` may be missing, None, or an empty list — guard the
             # index so the diagnostic hint itself never raises (which would
             # mask the real "empty content" cause with an IndexError).
@@ -567,18 +1028,78 @@ class HttpApiClient(ApiClient):
             has_reasoning = bool(msg.get("reasoning_content"))
             hint = (
                 " (model returned only reasoning_content; the final answer is "
-                "empty — retry, raise max_tokens, or switch to a non-thinking model)"
+                "empty — retry with a larger max_tokens, or switch to a "
+                "non-thinking model)"
                 if has_reasoning
                 else ""
             )
             # Empty content is usually a max_tokens issue, not a transient
             # error, so ``retryable`` stays False.
             raise ApiError(
-                f"API returned empty content{hint}\nBody: {_bounded_text(data)}"
+                f"API returned empty content{hint}\nBody: {_bounded_text(data)}",
+                retryable=False,
             )
 
         usage = _normalize_usage(data.get("usage"))
         return content, usage
+
+    def _raise_for_http_error(
+        self,
+        response: httpx.Response,
+        body: bytes,
+        model: str,
+        safe_url: str,
+    ) -> None:
+        """Raise ``ApiError`` for a non-200 HTTP response.
+
+        Mirrors the retry classification rules: hard configuration / billing
+        errors are never retried, 429 / 5xx and rate-limit hints are.
+        """
+        try:
+            data = json.loads(body)
+        except Exception:
+            data = {}
+
+        detail = None
+        if isinstance(data, dict):
+            # Use the shared extractor so ``error_msg`` (qianfan), ``message``
+            # and ``msg`` are all recognised — otherwise the upstream message
+            # is lost and the whole body is echoed instead.
+            detail = _provider_error_message(data)
+            if detail == "unknown error":
+                detail = None
+        body_text = body.decode("utf-8", errors="replace")
+        logger.error(
+            "http_error_response",
+            url=safe_url,
+            model=model,
+            status_code=response.status_code,
+            detail=detail,
+        )
+        # Step 1: hard configuration / billing errors must NEVER retry,
+        # even when status is 429 / 5xx (e.g. sensenova's "Workspace
+        # allocated quota exceeded" returns 429 but is a max_tokens wall).
+        override_match = _first_override_keyword(data)
+        if override_match is not None:
+            logger.warning(
+                "non_retryable_override",
+                url=safe_url,
+                model=model,
+                status_code=response.status_code,
+                matched_keyword=override_match,
+            )
+            retryable = False
+        else:
+            # Retryable on 429 / 5xx, or when the body hints at rate limiting.
+            retryable = _is_retryable_status(response.status_code) or _body_hints_rate_limit(data)
+        raise ApiError(
+            f"API HTTP {response.status_code}: "
+            f"{_bounded_text(detail or body_text or 'unknown error')}",
+            retryable=retryable,
+            retry_after=(
+                _extract_retry_after(dict(response.headers)) if retryable else None
+            ),
+        )
 
 
 def create_client(settings: Settings) -> ApiClient:

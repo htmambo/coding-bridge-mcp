@@ -32,7 +32,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import uuid
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # --- pick mode BEFORE importing server modules ---------------------------
@@ -47,6 +49,13 @@ os.environ.setdefault("MCP_MAX_CONTEXT_CHARS", "200000")
 from coding_bridge_mcp import server  # noqa: E402
 from coding_bridge_mcp.api_client import ApiError, HttpApiClient  # noqa: E402
 from coding_bridge_mcp.config import Settings  # noqa: E402
+
+# This script may be run directly (``python tests/review_smoke.py``), in which
+# case the repository root is not importable as a package. Put it on the path
+# so the shared HTTP doubles can be imported either way.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tests.http_spy import _FakeStreamContext, _FakeStreamResponse  # noqa: E402
 
 
 CODE_SAMPLE = '''"""Sample code under review — intentionally has common defects."""
@@ -386,11 +395,29 @@ async def demo():
         response.text = json.dumps(response.json.return_value)
         return response
 
+    def _fake_stream(*args, **kwargs):
+        """Streaming dialect: the client streams by default.
+
+        The 429 body mentions no ``stream`` keyword, so the client must keep
+        the error's retry semantics instead of falling back to buffered mode.
+        """
+        nonlocal call_count
+        call_count += 1
+        body = {"error": {"message": "Workspace allocated quota exceeded"}}
+        return _FakeStreamContext(
+            _FakeStreamResponse(
+                429,
+                lines=["data: " + json.dumps(body), "data: [DONE]"],
+                body=json.dumps(body).encode("utf-8"),
+            )
+        )
+
     with patch("httpx.AsyncClient") as mock_cls:
         fake_httpx = MagicMock()
         fake_httpx.__aenter__ = AsyncMock(return_value=fake_httpx)
         fake_httpx.__aexit__ = AsyncMock(return_value=None)
         fake_httpx.post = _fake_post
+        fake_httpx.stream = _fake_stream
         mock_cls.return_value = fake_httpx
 
         try:

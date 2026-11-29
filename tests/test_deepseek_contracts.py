@@ -27,16 +27,16 @@ What we lock down here:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from importlib import reload
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from typing import Any
 
 from coding_bridge_mcp import api_client as api_client_module
 from coding_bridge_mcp import config as config_module
 from coding_bridge_mcp.config import Settings
+from tests import http_spy
 
 # Re-resolve ApiError / HttpApiClient via ``api_client_module`` inside each
 # test that needs to compare exception types. A top-level ``from ... import
@@ -135,35 +135,12 @@ def _spy_async_client(
     *,
     status_code: int = 200,
     body: dict | None = None,
-) -> MagicMock:
-    """Patch httpx.AsyncClient; record the post() call kwargs in ``captured``."""
-    response_body = body if body is not None else {
-        "choices": [{"message": {"content": "ok"}}],
-    }
-
-    def _spy(*args, **kwargs):
-        captured["ctor_args"] = args
-        captured["ctor_kwargs"] = dict(kwargs)
-        fake = MagicMock()
-        fake.__aenter__ = AsyncMock(return_value=fake)
-        fake.__aexit__ = AsyncMock(return_value=None)
-
-        post_response = MagicMock()
-        post_response.status_code = status_code
-        post_response.json.return_value = response_body
-        # Mirror a real HTTP response body — JSON-serialised, not str(dict).
-        post_response.text = json.dumps(response_body, ensure_ascii=False)
-
-        async def _post(*p_args, **p_kwargs):
-            captured["post_url"] = p_args[0] if p_args else p_kwargs.get("url")
-            captured["post_headers"] = p_kwargs.get("headers", {})
-            captured["post_payload"] = p_kwargs.get("json")
-            return post_response
-
-        fake.post = _post
-        return fake
-
-    return patch("httpx.AsyncClient", side_effect=_spy)
+    **kwargs,
+) -> Any:
+    """Patch httpx.AsyncClient; record the request kwargs in ``captured``."""
+    return http_spy.make_spy_client(
+        captured, status_code=status_code, body=body, **kwargs
+    )
 
 
 def test_deepseek_posts_to_documented_endpoint() -> None:
@@ -174,7 +151,7 @@ def test_deepseek_posts_to_documented_endpoint() -> None:
             [{"role": "user", "content": "ping"}],
             model="deepseek-v4-pro",
         ))
-    assert captured["post_url"] == "https://api.deepseek.com/chat/completions"
+    assert captured["stream_url"] == "https://api.deepseek.com/chat/completions"
 
 
 def test_deepseek_sends_bearer_authorization() -> None:
@@ -185,41 +162,36 @@ def test_deepseek_sends_bearer_authorization() -> None:
             [{"role": "user", "content": "ping"}],
             model="deepseek-v4-pro",
         ))
-    headers = captured["post_headers"]
+    headers = captured["stream_headers"]
     assert headers.get("Authorization") == "Bearer deepseek-test-key"
     assert headers.get("Content-Type") == "application/json"
 
 
 def test_deepseek_request_payload_shape() -> None:
-    """Payload contains model, messages, stream=False, and configured max_tokens."""
+    """Payload contains model, messages, stream=True, and configured max_tokens."""
     captured: dict = {}
     with _spy_async_client(captured):
         asyncio.run(HttpApiClient(_deepseek_settings()).call(
             [{"role": "user", "content": "ping"}],
             model="deepseek-v4-pro",
         ))
-    payload = captured["post_payload"]
+    payload = captured["stream_payload"]
     assert payload["model"] == "deepseek-v4-pro"
     assert payload["messages"] == [{"role": "user", "content": "ping"}]
-    assert payload["stream"] is False
+    assert payload["stream"] is True
     assert payload["max_tokens"] == 8_192
 
 
 def test_deepseek_200_response_returns_content_and_usage() -> None:
-    """Standard OpenAI-shape 200 response yields content and normalized usage."""
+    """A streamed 200 response yields content and normalized usage."""
     captured: dict = {}
-    body = {
-        "id": "chatcmpl-abc",
-        "object": "chat.completion",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
-        "usage": {
-            "prompt_tokens": 11,
-            "completion_tokens": 22,
-            "total_tokens": 33,
-            "prompt_tokens_details": {"cached_tokens": 4},
-        },
+    usage_block = {
+        "prompt_tokens": 11,
+        "completion_tokens": 22,
+        "total_tokens": 33,
+        "prompt_tokens_details": {"cached_tokens": 4},
     }
-    with _spy_async_client(captured, body=body):
+    with _spy_async_client(captured, stream_content="pong", stream_usage=usage_block):
         content, usage = asyncio.run(
             HttpApiClient(_deepseek_settings()).call(
                 [{"role": "user", "content": "ping"}],
@@ -238,23 +210,14 @@ def test_deepseek_200_response_returns_content_and_usage() -> None:
 
 
 def test_deepseek_thinking_response_returns_final_content_not_reasoning() -> None:
-    """deepseek-v4-pro thinking mode adds ``reasoning_content``; we return only
-    the final ``content`` and ignore the chain-of-thought field."""
+    """deepseek-v4-pro thinking mode streams ``reasoning_content``; we return
+    only the final ``content`` and ignore the chain-of-thought field."""
     captured: dict = {}
-    body = {
-        "id": "chatcmpl-xyz",
-        "object": "chat.completion",
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "reasoning_content": "let me think step by step...",
-                "content": "final answer",
-            },
-            "finish_reason": "stop",
-        }],
-    }
-    with _spy_async_client(captured, body=body):
+    with _spy_async_client(
+        captured,
+        stream_content="final answer",
+        stream_reasoning="let me think step by step...",
+    ):
         content, usage = asyncio.run(HttpApiClient(_deepseek_settings()).call(
             [{"role": "user", "content": "ping"}],
             model="deepseek-v4-pro",
@@ -272,20 +235,12 @@ def test_deepseek_empty_content_raises_with_reasoning_hint() -> None:
     """
     ApiError_cls = api_client_module.ApiError
     captured: dict = {}
-    body = {
-        "id": "chatcmpl-empty",
-        "object": "chat.completion",
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "reasoning_content": "thoughts but no conclusion",
-                "content": "",
-            },
-            "finish_reason": "stop",
-        }],
-    }
-    with _spy_async_client(captured, body=body):
+    # Only reasoning is streamed — no content frame ever arrives.
+    with _spy_async_client(
+        captured,
+        stream_content="",
+        stream_reasoning="thoughts but no conclusion",
+    ):
         with pytest.raises(ApiError_cls, match="empty content"):
             asyncio.run(HttpApiClient(_deepseek_settings()).call(
                 [{"role": "user", "content": "ping"}],
@@ -294,13 +249,16 @@ def test_deepseek_empty_content_raises_with_reasoning_hint() -> None:
 
 
 def test_deepseek_missing_content_field_raises_structure_error() -> None:
-    """A ``message`` with no ``content`` key at all hits the structural guard.
+    """A buffered ``message`` with no ``content`` key hits the structural guard.
 
-    This is distinct from ``content: ""``: a missing key raises ``KeyError``,
-    caught by the first ``except`` and surfaced as an "Unexpected API response
-    structure" ``ApiError`` — never reaching the ``if not content`` branch, so
-    no reasoning hint is appended. Pinned here so a future refactor that
-    collapses the two paths must consciously update the contract.
+    This is distinct from ``content: ""``: a missing key is a *structural*
+    failure — the body carries no chat completion at all — so it is reported
+    as an unparseable body rather than as empty content, and no reasoning hint
+    is appended. Pinned here so a future refactor that collapses the two
+    paths must consciously update the contract.
+
+    The provider answers with a plain JSON body (not an event stream), which
+    drives the client down the buffered fallback path where this guard lives.
     """
     ApiError_cls = api_client_module.ApiError
     captured: dict = {}
@@ -313,8 +271,13 @@ def test_deepseek_missing_content_field_raises_structure_error() -> None:
             "finish_reason": "stop",
         }],
     }
-    with _spy_async_client(captured, body=body):
-        with pytest.raises(ApiError_cls, match="Unexpected API response structure"):
+    with _spy_async_client(
+        captured,
+        body=body,
+        stream_content_type="application/json",
+        post_body=body,
+    ):
+        with pytest.raises(ApiError_cls, match="no usable chat structure"):
             asyncio.run(HttpApiClient(_deepseek_settings()).call(
                 [{"role": "user", "content": "ping"}],
                 model="deepseek-v4-pro",
@@ -353,13 +316,8 @@ def test_deepseek_4xx_response_surfaces_message() -> None:
 def test_deepseek_response_without_usage_returns_none() -> None:
     """Provider that omits ``usage`` must not crash; content still returned."""
     captured: dict = {}
-    body = {
-        "id": "chatcmpl-abc",
-        "object": "chat.completion",
-        "choices": [{"message": {"content": "pong"}}],
-        # No "usage" key on purpose — _normalize_usage returns None.
-    }
-    with _spy_async_client(captured, body=body):
+    # No usage on the terminal frame on purpose — _normalize_usage returns None.
+    with _spy_async_client(captured, stream_content="pong", stream_usage=None):
         content, usage = asyncio.run(HttpApiClient(_deepseek_settings()).call(
             [{"role": "user", "content": "ping"}],
             model="deepseek-v4-pro",

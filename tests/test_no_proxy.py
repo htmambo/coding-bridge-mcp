@@ -14,6 +14,7 @@ import pytest
 
 from coding_bridge_mcp.api_client import HttpApiClient
 from coding_bridge_mcp.config import Settings
+from tests.http_spy import _FakeStreamContext, _FakeStreamResponse, sse_frames
 
 
 def _settings() -> Settings:
@@ -50,11 +51,18 @@ def test_http_client_disables_trust_env(monkeypatch: pytest.MonkeyPatch) -> None
 
     def _spy(*args: object, **kwargs: object) -> object:
         captured.update(kwargs)
-        # Return an async context manager whose post() returns a fake 200.
+        # Return a client that serves a fake 200 over the streaming dialect
+        # (the production path) and the buffered dialect (the fallback).
         fake = MagicMock()
         fake.__aenter__ = AsyncMock(return_value=fake)
         fake.__aexit__ = AsyncMock(return_value=None)
-
+        fake.stream = lambda *a, **k: _FakeStreamContext(
+            _FakeStreamResponse(
+                200,
+                lines=sse_frames("ok"),
+                body=b'{"code":0,"choices":[{"message":{"content":"ok"}}]}',
+            )
+        )
         post_response = MagicMock()
         post_response.status_code = 200
         post_response.json.return_value = {
@@ -91,6 +99,13 @@ def test_http_client_does_not_pass_explicit_proxy(monkeypatch: pytest.MonkeyPatc
         fake = MagicMock()
         fake.__aenter__ = AsyncMock(return_value=fake)
         fake.__aexit__ = AsyncMock(return_value=None)
+        fake.stream = lambda *a, **k: _FakeStreamContext(
+            _FakeStreamResponse(
+                200,
+                lines=sse_frames("ok"),
+                body=b'{"code":0,"choices":[{"message":{"content":"ok"}}]}',
+            )
+        )
         post_response = MagicMock()
         post_response.status_code = 200
         post_response.json.return_value = {

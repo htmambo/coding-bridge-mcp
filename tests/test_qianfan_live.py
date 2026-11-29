@@ -19,7 +19,7 @@ in the environment (or a project ``.env`` that ``python-dotenv`` will load —
 via ``pytest.skip``.
 
 The test uses ``settings.default_model`` rather than pinning a specific
-model name: qianfan Coding Plan serves ``glm-5.2`` (profile default) plus
+model name: qianfan Coding Plan serves ``glm-5.3`` (profile default) plus
 overrides like ``glm-5.3-flash`` set via ``QIANFAN_MODEL``. Pinning a name
 would force every operator to re-edit this test whenever they switch
 models. The model string is asserted only to be non-empty — drift
@@ -138,7 +138,7 @@ async def test_qianfan_end_to_end_smoke(monkeypatch, request):
     Drives the live HTTP layer against the documented Coding Plan endpoint
     (``https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions``)
     with whatever model ``settings.default_model`` resolves to. Since the
-    profile default ``glm-5.2`` (and the ``QIANFAN_MODEL`` overrides like
+    profile default ``glm-5.3`` (and the ``QIANFAN_MODEL`` overrides like
     ``glm-5.3-flash`` confirmed via the live script on 2026-09-05) are
     served by the upstream, the only legal outcome is a 200 success; any
     error is a real bug.

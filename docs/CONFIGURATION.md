@@ -120,7 +120,7 @@ PROVIDER > SPARK_MODE（旧兼容变量） > xfyun-coding
 |---|---|---|
 | `xfyun-coding` | `https://maas-coding-api.cn-huabei-1.xf-yun.com/v2/chat/completions` | `astron-code-latest` |
 | `volcengine-coding` | `https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions` | `ark-code-latest` |
-| `qianfan-coding` | `https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions` | `glm-5.2` |
+| `qianfan-coding` | `https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions` | `glm-5.3` |
 | `opencode-go` | `https://opencode.ai/zen/go/v1/chat/completions` | `glm-5.2` |
 | `sensenova` | `https://token.sensenova.cn/v1/chat/completions` | `glm-5.2` |
 | `deepseek` | `https://api.deepseek.com/chat/completions` | `deepseek-v4-pro` |

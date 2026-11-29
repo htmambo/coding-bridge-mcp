@@ -64,7 +64,7 @@ def test_qianfan_provider_profile_loaded() -> None:
     profile = providers.get_provider("qianfan-coding")
     assert profile.mode == "http"
     assert profile.default_api_url == "https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions"
-    assert profile.default_model == "glm-5.2"
+    assert profile.default_model == "glm-5.3"
     assert profile.api_key_env_vars == ["QIANFAN_API_KEY", "API_KEY"]
     assert profile.api_url_env_vars == ["QIANFAN_API_URL"]
     assert profile.model_env_vars == ["QIANFAN_MODEL"]
@@ -79,7 +79,7 @@ def test_qianfan_settings_resolve() -> None:
 
     assert settings.provider == "qianfan-coding"
     assert settings.api_url == "https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions"
-    assert settings.default_model == "glm-5.2"
+    assert settings.default_model == "glm-5.3"
     assert settings.api_password == "qianfan-test-key"
 
 

@@ -12,7 +12,7 @@ Coding Bridge MCP 通过统一的 OpenAI 兼容 HTTP 客户端接入多个厂商
 |----------|------|------|----------|----------|
 | **xfyun-coding**（默认） | OpenAI 兼容 | `SPARK_API_KEY`（HTTP Bearer） | `https://maas-coding-api.cn-huabei-1.xf-yun.com/v2/chat/completions` | `astron-code-latest` |
 | **volcengine-coding** | OpenAI 兼容 | `VOLCENGINE_API_KEY`（HTTP Bearer） | `https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions` | `ark-code-latest` |
-| **qianfan-coding** | OpenAI 兼容 | `QIANFAN_API_KEY`（HTTP Bearer） | `https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions` | `glm-5.2` |
+| **qianfan-coding** | OpenAI 兼容 | `QIANFAN_API_KEY`（HTTP Bearer） | `https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions` | `glm-5.3` |
 | **sensenova** ⚠️ 配额极低 | OpenAI 兼容 | `SENSENOVA_API_KEY`（HTTP Bearer） | `https://token.sensenova.cn/v1/chat/completions` | `glm-5.2` |
 | **deepseek** | OpenAI 兼容 | `DEEPSEEK_API_KEY`（HTTP Bearer） | `https://api.deepseek.com/chat/completions` | `deepseek-v4-pro` |
 | **opencode-go** ⚠️ experimental | OpenAI 兼容 | `OPENCODE_API_KEY`（HTTP Bearer） | `https://opencode.ai/zen/go/v1/chat/completions` | `glm-5.2` |
@@ -592,7 +592,7 @@ claude
 | `VOLCENGINE_MODEL` | `ark-code-latest` | 火山默认模型覆盖 |
 | `QIANFAN_API_KEY` | - | 千帆 Coding Plan 专用 API Key；优先于 `API_KEY` |
 | `QIANFAN_API_URL` | 见 Provider | 千帆 Coding Plan 端点覆盖 |
-| `QIANFAN_MODEL` | `glm-5.2` | 千帆默认模型覆盖 |
+| `QIANFAN_MODEL` | `glm-5.3` | 千帆默认模型覆盖 |
 | `SENSENOVA_API_KEY` | - | 商汤 SenseNova 专用 API Key；优先于 `API_KEY` |
 | `SENSENOVA_API_URL` | 见 Provider | 商汤 SenseNova 端点覆盖 |
 | `SENSENOVA_MODEL` | `glm-5.2` | 商汤默认模型覆盖（可选 `sensenova-6.7-flash-lite`，配额极低时换用以提吞吐） |
@@ -663,7 +663,7 @@ claude
 |---|---|---|---|
 | `xfyun-coding` | `1048576` | `8192` | 可由 `MCP_MAX_CONTEXT_CHARS` 覆盖 |
 | `volcengine-coding` | `1048576` | `8192` | 可由 `MCP_MAX_CONTEXT_CHARS` 覆盖 |
-| `qianfan-coding` | `1048576` | `65536` | 默认模型 `glm-5.2`（推荐 `glm-5.2` / `glm-5.3-flash` 共 1M 上下文 / 128K 输出；`MCP_MAX_TOKENS` 可覆盖至模型上限） |
+| `qianfan-coding` | `1048576` | `65536` | 默认模型 `glm-5.3`（推荐 `glm-5.3` / `glm-5.3-flash` 共 1M 上下文 / 128K 输出；`MCP_MAX_TOKENS` 可覆盖至模型上限） |
 | `sensenova` | `1048576` | `4096` | ⚠️ 配额极低；默认模型 `glm-5.2`；workspace 单请求 `max_tokens` 上限 4096（2026-08-18 实测，超限返回误导性 429），默认值已贴近上限，避免被自动重试放大消耗 |
 | `deepseek` | `1048576` | `8192` | 默认模型 `deepseek-v4-pro` |
 | `opencode-go` | `1048576` | `8192` | ⚠️ experimental；默认模型 `glm-5.2` |

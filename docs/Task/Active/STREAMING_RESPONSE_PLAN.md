@@ -146,6 +146,8 @@ MCP server 由 `uvx --from git+https://github.com/htmambo/coding-bridge-mcp.git`
 - P3-R3-6 谎报 content-type 的裸 JSON 被误判为语义失败 → 新增 frame 计数器，零帧响应判定为结构性失败并回退（已实测验证）
 - P3-R3-4 观测性 → `http_response` 日志补 `frames`
 
+**第四轮复审（精简载荷重发）**：首轮复审因超时失败（MCP server 的 600s 上限）—— 原因查明：运行中的 server 进程是 17:19 构建的**非流式旧版**（推送前启动），处理大 payload 极慢，**恰好就是本次要修的那个问题本身**。改用精简载荷（仅第四轮修复涉及的代码段，17KB）重新发起复审。
+
 ### 自查验证
 
 - **穷举异常逃逸审计**：对 8 种响应形态（SSE 正常 / SSE 零帧 / 非 SSE JSON / 非 SSE 垃圾 / 400 stream 拒绝 / 429 / 500 HTML / 401）× 3 种网络异常（ReadTimeout / ConnectError / ReadError）做穷举测试，**全部归类为 `ApiError`，无一例未分类异常逃逸**。
@@ -153,3 +155,5 @@ MCP server 由 `uvx --from git+https://github.com/htmambo/coding-bridge-mcp.git`
 - **错误分类等价性**：已实测确认流式与缓冲两路在 429 限流（重试）、硬配额（override，不重试）、401（不重试）三种场景下行为一致。
 - **流式中途断流**：httpx 抛出的网络层错误被正确映射为 `retryable=True`；仅「坏帧」走不可重试路径（协议问题而非网络抖动，属刻意区分）。
 - **真实错误体格式**：已实测 qianfan 的 401 响应体为嵌套结构 `{"error": {"code", "message", "type"}}`，平铺格式 `{"code", "error_msg"}` 亦存在 —— `_provider_error_message` 两种都能正确提取。
+- **`_buffered_request` 捕获范围**：已实测其 `except httpx.*` 不会误捕获内部已转成 `ApiError` 的异常（Python 按异常类型匹配），最终错误 `retryable=False` 正确。
+- **`aread()` 调用时机**：已实测其在 `async with` 块内调用时响应仍可读（`closed=False`），块退出后正确关闭（`closed=True`）。
